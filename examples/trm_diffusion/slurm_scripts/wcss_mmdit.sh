@@ -26,7 +26,8 @@
 #     blinded, bf16); _steer<k> steers blocks k-11 only, _bsx<k> = batch 768 -> 768k (256 x 3k), _cond keeps the
 #     painter's own condition; _lr<x> / _wd<x> set the thinker's lr / weight decay (default 1e-4 / 0.3);
 #     _tx0 the thinker's CNN reads the clean target x0 in place of x_t (train.thinker_sees_x0=x_noisy: a
-#     distillation teacher; the painter's input is unchanged);
+#     distillation teacher; the painter's input is unchanged); _distX / _distXc distillation students
+#     (mode=thinker_act_distill, no painter in training) of the `_tx0` teacher @15k, blinded / conditioned (_cond iff Xc);
 #     _tn/_fp32/_act as for the p16 thinkers below
 # Oracle-screen follow-ups (Sudoku, steering from block 1):
 #   mnist_thinker_uncond_tshift  painter conditioning nulled + training t shifted noisy
@@ -111,6 +112,8 @@
 #           _distA / _distB (mode=thinker_act_distill: trained only to reproduce a frozen `_seex0` teacher's
 #                   steering code through its frozen translator, no painter in training; A = the no-lever seex0
 #                   run @20k, B = the tn2 seex0 run @5k; needs _act before it and the p16_all painter)
+#           _distX / _distXc (as _distA, teacher = the no-lever `_tx0` run on the plain p16 painter @5k: X blinded,
+#                   Xc conditioned; the student's painter must match the teacher's: no painter suffix, _cond iff Xc)
 #           _gram<beta> (mode=thinker_act_gram: GRAM stochastic thinker, z_H = u + eps after every H-cycle; posterior
 #                   on the solved image in training, prior in eval (logged as prior samples and, suffix _pmean, prior
 #                   mean); loss + beta * KL with balancing 0.8 and 0.5 free nats per token; halt labels from the
@@ -168,6 +171,10 @@ MNIST_PAINTER=runs/mnist_mmdit_painter/checkpoint_final.pt
 CLEVR_PAINTER=runs/clevr_mmdit_painter/checkpoint_final.pt
 DIST_A=runs/mnist_thinker_mmdit_p16_all_fp32_act_seex0_chain_temb/checkpoint_step-20000.pt
 DIST_B=runs/mnist_thinker_mmdit_p16_all_fp32_act_tn2_seex0_chain_temb/checkpoint_step-5000.pt
+DIST_X=runs/mnist_thinker_mmdit_p16_act_tx0_chain_temb/checkpoint_step-5000.pt
+DIST_XC=runs/mnist_thinker_mmdit_p16_cond_act_tx0_chain_temb/checkpoint_step-5000.pt
+CLEVR_DIST_X=runs/clevr_thinker_mmdit_cnn_tn1_act_lr5e-5_wd0.6_tx0/checkpoint_step-15000.pt
+CLEVR_DIST_XC=runs/clevr_thinker_mmdit_cnn_cond_tn1_act_lr5e-5_wd0.6_tx0/checkpoint_step-15000.pt
 MNIST_EVAL="eval.eval_every=5000 eval_callbacks.0.num_samples=1024"
 CLEVR_EVAL="eval.eval_every=5000 eval_callbacks.1.n_samples=1024"
 MNIST_S1="painter.steer_from_block=1 translator.num_blocks=7"
@@ -251,6 +258,7 @@ case $RUN in
     # painter suffixes pick the painter checkpoint, thinker-only ones (_steer0, _fp32) do not
     DDPM="diffusion=ddpm sampling=cfg painter.objective=ddpm painter.time_cond_scale=1"
     PSIDE="painter.net.patch_size=16"; STAGE1=""; STAGE2=""; PV=""; TV=""; WIDTH=384; DEPTH=8; STEER=1
+    DIST_PV=""; DIST_COND=""  # the distillation teacher's painter suffix and whether it kept the painter's condition
     BLIND="+train.force_unconditional_painter=true"; NOCOND=0; KV=0; ISDDPM=0
     THINKER_IN="experiment=mnist_thinker_mmdit_cnn"  # CNN over puzzle + x_t (as the working puzzle runs)
     STEER_TO=""
@@ -309,8 +317,14 @@ case $RUN in
         hm[0-9]*) STAGE2="$STAGE2 ++train.act_halt_label_margin=${tok#hm}"; TV="${TV}_$tok" ;;
         nohalt) STAGE2="$STAGE2 train.act_halt_threshold=-1e9"; TV="${TV}_$tok" ;;
         rhalt[0-9]*) STAGE2="$STAGE2 +train.act_random_halt_prob=${tok#rhalt}"; TV="${TV}_$tok" ;;
-        distA) STAGE2="$STAGE2 mode=thinker_act_distill +train.distill_teacher_checkpoint=$DIST_A"; TV="${TV}_$tok" ;;
-        distB) STAGE2="$STAGE2 mode=thinker_act_distill +train.distill_teacher_checkpoint=$DIST_B"; TV="${TV}_$tok" ;;
+        distA) STAGE2="$STAGE2 mode=thinker_act_distill +train.distill_teacher_checkpoint=$DIST_A"; TV="${TV}_$tok"
+               DIST_PV=_all; DIST_COND=0 ;;
+        distB) STAGE2="$STAGE2 mode=thinker_act_distill +train.distill_teacher_checkpoint=$DIST_B"; TV="${TV}_$tok"
+               DIST_PV=_all; DIST_COND=0 ;;
+        distX) STAGE2="$STAGE2 mode=thinker_act_distill +train.distill_teacher_checkpoint=$DIST_X"; TV="${TV}_$tok"
+               DIST_PV=""; DIST_COND=0 ;;
+        distXc) STAGE2="$STAGE2 mode=thinker_act_distill +train.distill_teacher_checkpoint=$DIST_XC"; TV="${TV}_$tok"
+                DIST_PV=""; DIST_COND=1 ;;
         gramch) STAGE2="$STAGE2 +thinker.gram_sigma=channel"; TV="${TV}_$tok" ;;
         pstate) STAGE2="$STAGE2 +thinker.gram_state=p"; TV="${TV}_$tok" ;;
         gram[0-9]*) STAGE2="$STAGE2 mode=thinker_act_gram thinker._target_=models.gram_thinkers.GramSpatialTRM"
@@ -345,8 +359,11 @@ case $RUN in
       [[ $TV == *_gram* && $TV != *_act_*gram* ]] && { echo "$RUN: _gram<beta> needs _act before it" >&2; exit 1; }
       [[ $TV == *_gramch* && $TV != *_gram[0-9]* ]] && { echo "$RUN: _gramch needs _gram<beta>" >&2; exit 1; }
       [[ $TV == *_pstate* && $TV != *_gram[0-9]* ]] && { echo "$RUN: _pstate needs _gram<beta>" >&2; exit 1; }
-      [[ $TV == *_dist* && ( $TV != *_act_*dist* || $PV != _all ) ]] && {
-        echo "$RUN: _distA/_distB need _act before them and the p16_all painter (the teachers' painter)" >&2; exit 1; }
+      [[ $TV == *_dist* && $TV != *_act_*dist* ]] && { echo "$RUN: _dist<teacher> needs _act before it" >&2; exit 1; }
+      [[ -n $DIST_COND && $PV != "$DIST_PV" ]] && {
+        echo "$RUN: the teacher's painter is mnist_mmdit_painter_p16$DIST_PV, not ..._p16$PV" >&2; exit 1; }
+      [[ $DIST_COND == 1 && -n $BLIND ]] && { echo "$RUN: _distXc's teacher kept the painter's condition: add _cond" >&2; exit 1; }
+      [[ $DIST_COND == 0 && -z $BLIND ]] && { echo "$RUN: this teacher had the painter blinded: drop _cond" >&2; exit 1; }
       # eval samples with 5 steps; DDPM painters also start at t=99 (see the header)
       if [[ $ISDDPM == 1 ]]; then STAGE2="$STAGE2 sampling.num_inference_steps=5 +diffusion.timestep_spacing=trailing"
       else STAGE2="$STAGE2 sampling.num_inference_steps=5"; fi
@@ -408,10 +425,16 @@ case $RUN in
         tx0) STAGE2="$STAGE2 +train.thinker_sees_x0=x_noisy"
              STAGE2="$STAGE2 +eval_callbacks.0.with_target_image=true +eval_callbacks.1.with_target_image=true"
              TV="${TV}_$tok" ;;
+        distX|distXc) [[ $tok == distX ]] && T=$CLEVR_DIST_X || T=$CLEVR_DIST_XC
+                      STAGE2="$STAGE2 mode=thinker_act_distill +train.distill_teacher_checkpoint=$T"
+                      STAGE2="$STAGE2 +train.distill_teacher_sees_x0=x_noisy"; TV="${TV}_$tok" ;;
         *) echo "unknown variant '$tok' in $RUN" >&2; exit 1 ;;
       esac
     done
     RUN=clevr_thinker_mmdit_cnn$TV
+    [[ $TV == *_dist* && $TV != *_act_*dist* ]] && { echo "$RUN: _distX/_distXc need _act before them" >&2; exit 1; }
+    [[ $TV =~ _distXc(_|$) && -n $BLIND ]] && { echo "$RUN: _distXc's teacher kept the painter's condition: add _cond" >&2; exit 1; }
+    [[ $TV =~ _distX(_|$) && -z $BLIND ]] && { echo "$RUN: _distX's teacher had the painter blinded: drop _cond" >&2; exit 1; }
     clevr_train experiment=clevr_thinker_mmdit_cnn painter.checkpoint=$CLEVR_PAINTER $BLIND $STAGE2 $CLEVR_EVAL ;;
   *)
     echo "unknown run '$RUN' (see the header of $0)" >&2; exit 1 ;;
