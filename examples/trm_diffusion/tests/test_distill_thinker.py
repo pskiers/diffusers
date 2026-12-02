@@ -40,9 +40,11 @@ def _build(overrides):
     return build_model(cfg, instantiate(cfg.diffusion)), cfg
 
 
-def _distill_model():
+def _distill_model(extra=()):
     model, cfg = _build(
-        _overrides("ov_all_act.txt") + ["mode=thinker_act_distill", f"+train.distill_teacher_checkpoint={TEACHER}"]
+        _overrides("ov_all_act.txt")
+        + ["mode=thinker_act_distill", f"+train.distill_teacher_checkpoint={TEACHER}"]
+        + list(extra)
     )
     return model.cuda(), cfg
 
@@ -107,3 +109,18 @@ def test_train_step_moves_only_the_student():
     assert any(k.startswith("thinker.inner") for k in moved) and any(k.startswith("condition_encoder.") for k in moved)
     for p in model.teacher_thinker.parameters():
         assert p.grad is None
+
+
+@pytest.mark.parametrize("p, all_halted", [(1.0, True), (0.0, False)])
+def test_random_halt_ignores_the_head(p, all_halted):
+    model, cfg = _distill_model([f"+train.act_random_halt_prob={p}", "train.act_halt_threshold=1e9"])
+    model.train()
+    ds = instantiate(cfg.data.train_dataset)
+    batch = collate_data_samples([ds[i] for i in range(16)])
+    acc = SimpleNamespace(
+        device=torch.device("cuda"), backward=lambda l: l.backward(), clip_grad_norm_=torch.nn.utils.clip_grad_norm_
+    )
+    model.train_step([batch], acc, model.build_optimizers(1, 100), None, 0)
+    halted = model._act_carry[0]["halted"]
+    # threshold 1e9: the head wants to halt everywhere, so without the random policy everything would halt by step 2
+    assert bool(halted.all()) if all_halted else not bool(halted.any())

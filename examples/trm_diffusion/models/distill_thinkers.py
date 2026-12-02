@@ -41,11 +41,16 @@ class ThinkerFrozenPainterDistillACT(ThinkerFrozenPainterACT):
     teacher_sees_x0: where the teacher read the clean target, as its run's train.thinker_sees_x0: "condition"
         (default; also the dataset-level `_seex0` teachers, whose condition image was the solved image) or
         "x_noisy".
+    random_halt_prob: if set, the halt head is ignored in training: after every step each sample halts with this
+        probability (and at n_sup), a control for what the head's halting adds. The head is still trained.
     """
 
-    def __init__(self, *args, teacher_checkpoint: str, teacher_sees_x0: str = "condition", **kwargs):
+    def __init__(
+        self, *args, teacher_checkpoint: str, teacher_sees_x0: str = "condition", random_halt_prob=None, **kwargs
+    ):
         super().__init__(*args, **kwargs)
         self.teacher_sees_x0 = teacher_sees_x0
+        self.random_halt_prob = random_halt_prob
         ck = torch.load(teacher_checkpoint, map_location="cpu", weights_only=False)
         sd = {**strip_compiled_prefix(ck["model_state"]), **strip_compiled_prefix(ck["ema_state"] or {})}
         self.teacher_encoder = copy.deepcopy(self.condition_encoder)
@@ -192,6 +197,8 @@ class ThinkerFrozenPainterDistillACT(ThinkerFrozenPainterACT):
                     torch.zeros(b, dtype=torch.long, device=device),
                 )
                 halted = halted & (slot["steps"] >= min_steps)
+            if self.random_halt_prob is not None:
+                halted = is_last_step | (torch.rand(halted.shape[0], device=device) < self.random_halt_prob)
             slot["pending_halt"] = head_wants_halt & ~halted & self.halt_lookahead
             slot["halted"] = halted
             for j in halted.nonzero(as_tuple=True)[0].tolist():

@@ -249,6 +249,9 @@ def build_model(cfg: DictConfig, scheduler) -> BaseModel:
             halt_lookahead=bool(cfg.train.get("act_halt_lookahead", True)),
             teacher_checkpoint=str(cfg.train.distill_teacher_checkpoint),
             teacher_sees_x0=str(cfg.train.get("distill_teacher_sees_x0", "condition")),
+            random_halt_prob=(
+                float(cfg.train.act_random_halt_prob) if cfg.train.get("act_random_halt_prob") is not None else None
+            ),
         )
 
     if mode == "thinker_act_paired":

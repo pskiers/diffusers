@@ -104,6 +104,10 @@
 #                     a teacher reading the solved image (painter's loss) and a student reading the puzzle (w * MSE to
 #                     the teacher's bridged code, teacher side detached); eval reads the puzzle)
 #           _klt<nats> (with _gram<beta>: KL budget, beta adapted from <beta> so the KL sits at <nats> per token)
+#           _hm<margin> (halt-head BCE label margin in absolute loss units, overriding _phh/_nhh's 1e-4; the
+#                        distillation loss is ~70x the UNet painter's, so 1e-4 there labels noise)
+#           _nohalt (halt threshold -1e9: the head never halts, every episode runs n_sup steps)
+#           _rhalt<p> (with _dist*: the head is ignored, each sample halts after every step with probability p)
 #           _distA / _distB (mode=thinker_act_distill: trained only to reproduce a frozen `_seex0` teacher's
 #                   steering code through its frozen translator, no painter in training; A = the no-lever seex0
 #                   run @20k, B = the tn2 seex0 run @5k; needs _act before it and the p16_all painter)
@@ -302,6 +306,9 @@ case $RUN in
         mix[0-9]*) STAGE2="$STAGE2 +train.thinker_x0_prob=${tok#mix}"; TV="${TV}_$tok" ;;
         pair[0-9]*) STAGE2="$STAGE2 mode=thinker_act_paired +train.pair_match_weight=${tok#pair}"; TV="${TV}_$tok" ;;
         klt[0-9]*) STAGE2="$STAGE2 +train.gram_kl_target=${tok#klt}"; TV="${TV}_$tok" ;;
+        hm[0-9]*) STAGE2="$STAGE2 ++train.act_halt_label_margin=${tok#hm}"; TV="${TV}_$tok" ;;
+        nohalt) STAGE2="$STAGE2 train.act_halt_threshold=-1e9"; TV="${TV}_$tok" ;;
+        rhalt[0-9]*) STAGE2="$STAGE2 +train.act_random_halt_prob=${tok#rhalt}"; TV="${TV}_$tok" ;;
         distA) STAGE2="$STAGE2 mode=thinker_act_distill +train.distill_teacher_checkpoint=$DIST_A"; TV="${TV}_$tok" ;;
         distB) STAGE2="$STAGE2 mode=thinker_act_distill +train.distill_teacher_checkpoint=$DIST_B"; TV="${TV}_$tok" ;;
         gramch) STAGE2="$STAGE2 +thinker.gram_sigma=channel"; TV="${TV}_$tok" ;;
@@ -332,6 +339,9 @@ case $RUN in
       [[ $TV == *_pair[0-9]* && $TV != *_act_*pair* ]] && { echo "$RUN: _pair<w> needs _act before it" >&2; exit 1; }
       [[ $TV == *_pair[0-9]* && $TV == *_mix[0-9]* ]] && { echo "$RUN: _pair<w> reads both views, not _mix" >&2; exit 1; }
       [[ $TV == *_klt[0-9]* && $TV != *_gram[0-9]* ]] && { echo "$RUN: _klt<nats> needs _gram<beta>" >&2; exit 1; }
+      [[ ( $TV == *_hm[0-9]* || $TV == *_nohalt* || $TV == *_rhalt[0-9]* ) && $TV != *_act_* ]] && {
+        echo "$RUN: _hm / _nohalt / _rhalt need _act (the halt head)" >&2; exit 1; }
+      [[ $TV == *_rhalt[0-9]* && $TV != *_dist* ]] && { echo "$RUN: _rhalt<p> is implemented for _dist* only" >&2; exit 1; }
       [[ $TV == *_gram* && $TV != *_act_*gram* ]] && { echo "$RUN: _gram<beta> needs _act before it" >&2; exit 1; }
       [[ $TV == *_gramch* && $TV != *_gram[0-9]* ]] && { echo "$RUN: _gramch needs _gram<beta>" >&2; exit 1; }
       [[ $TV == *_pstate* && $TV != *_gram[0-9]* ]] && { echo "$RUN: _pstate needs _gram<beta>" >&2; exit 1; }
