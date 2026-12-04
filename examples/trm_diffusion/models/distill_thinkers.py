@@ -43,14 +43,27 @@ class ThinkerFrozenPainterDistillACT(ThinkerFrozenPainterACT):
         "x_noisy".
     random_halt_prob: if set, the halt head is ignored in training: after every step each sample halts with this
         probability (and at n_sup), a control for what the head's halting adds. The head is still trained.
+    painter_weight: if > 0, the student's logits also steer the frozen painter through the frozen translator at every
+        step, and the loss per sample is the distillation loss + painter_weight * the painter's loss (per-sample MSE
+        to the painter's target, times sample.loss_weight when set), so steering that hurts the painter is penalized.
+        The halt head is then labeled from that combined loss. 0 (default): distillation only, painter not run.
     """
 
     def __init__(
-        self, *args, teacher_checkpoint: str, teacher_sees_x0: str = "condition", random_halt_prob=None, **kwargs
+        self,
+        *args,
+        teacher_checkpoint: str,
+        teacher_sees_x0: str = "condition",
+        random_halt_prob=None,
+        painter_weight: float = 0.0,
+        **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self.teacher_sees_x0 = teacher_sees_x0
         self.random_halt_prob = random_halt_prob
+        self.painter_weight = painter_weight
+        if painter_weight > 0 and self.train_cfg.minsnr_gamma is not None:
+            raise NotImplementedError("distill_painter_weight with minsnr_gamma")
         ck = torch.load(teacher_checkpoint, map_location="cpu", weights_only=False)
         sd = {**strip_compiled_prefix(ck["model_state"]), **strip_compiled_prefix(ck["ema_state"] or {})}
         self.teacher_encoder = copy.deepcopy(self.condition_encoder)
@@ -111,6 +124,13 @@ class ThinkerFrozenPainterDistillACT(ThinkerFrozenPainterACT):
         assert logits.shape == target.shape, (logits.shape, target.shape)
         return (self.bridge(logits) - target).pow(2).flatten(1).mean(1)
 
+    def painter_loss(self, sample: DataSample, logits: torch.Tensor) -> torch.Tensor:
+        """(B,) the painter's loss with the student's steering: per-sample MSE to sample.target (times loss_weight)."""
+        scale_fn = getattr(self.loss_fn, "scale_logits_for_painter", None)
+        pred = self.run_painter(sample, scale_fn(logits) if scale_fn is not None else logits)
+        per_sample = (pred.float() - sample.target.float()).pow(2).flatten(1).mean(1)
+        return per_sample * sample.loss_weight.float() if sample.loss_weight is not None else per_sample
+
     def train_step(self, micro_batches, accelerator, optimizers, ema, global_step, **kwargs):
         """ThinkerFrozenPainterACT.train_step with the distillation loss in place of the painter's loss."""
         device = accelerator.device
@@ -141,7 +161,7 @@ class ThinkerFrozenPainterDistillACT(ThinkerFrozenPainterACT):
                     }
                 )
 
-        total = 0.0
+        total, painter_total = 0.0, 0.0
         completed_histories: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         for i, slot in enumerate(self._act_carry):
             prev_halted = slot["halted"]
@@ -173,8 +193,12 @@ class ThinkerFrozenPainterDistillACT(ThinkerFrozenPainterACT):
                 self._encode_condition(sample), slot["z_H"], slot["z_L"], sample.puzzle_id, timesteps=sample.timesteps
             )
             per_sample = self.distill_loss(logits, slot["target"])
-            accelerator.backward(per_sample.mean() / K)
             total += per_sample.mean().item()
+            if self.painter_weight > 0:
+                p = self.painter_loss(sample, logits)
+                painter_total += p.mean().item()
+                per_sample = per_sample + self.painter_weight * p
+            accelerator.backward(per_sample.mean() / K)
             slot["steps"] = slot["steps"] + 1
 
             z_H0 = slot["z_H"][:, 0].detach()
@@ -217,6 +241,8 @@ class ThinkerFrozenPainterDistillACT(ThinkerFrozenPainterACT):
             ema.update(self)
 
         losses = {"distill_loss": total / K}
+        if self.painter_weight > 0:
+            losses["painter_loss"] = painter_total / K
         halt_loss = self.thinker.train_halt_head_ragged(completed_histories, label_margin=self.halt_label_margin)
         if completed_histories:
             losses["halt_head_loss"] = halt_loss

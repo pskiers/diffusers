@@ -124,3 +124,31 @@ def test_random_halt_ignores_the_head(p, all_halted):
     halted = model._act_carry[0]["halted"]
     # threshold 1e9: the head wants to halt everywhere, so without the random policy everything would halt by step 2
     assert bool(halted.all()) if all_halted else not bool(halted.any())
+
+
+def test_painter_weight_adds_the_painters_loss_through_the_student_only():
+    model, cfg = _distill_model(["+train.distill_painter_weight=10.0"])
+    model.train()
+    batch = collate_data_samples([instantiate(cfg.data.train_dataset)[i] for i in range(16)])
+    torch.manual_seed(0)
+    [d] = model.prep_mb_data([batch], torch.device("cuda"))
+    s = d["sample"]
+    logits, _, _ = model.thinker.reasoning_step(model._encode_condition(s), d["z_H"], d["z_L"], s.puzzle_id,
+                                                timesteps=s.timesteps)
+    p = model.painter_loss(s, logits)
+    assert p.shape == (16,) and torch.isfinite(p).all()
+    with torch.no_grad():  # the painter's loss under this steering, as ThinkerFrozenPainterACT computes it
+        ref = (model.run_painter(s, logits) - s.target).float().pow(2).flatten(1).mean(1)
+    assert torch.allclose(p.detach(), ref, rtol=1e-4, atol=1e-6)
+    p.mean().backward()  # reaches the student; translator, painter and teacher stay frozen
+    assert sum(q.grad.abs().sum() for q in model.thinker.parameters() if q.grad is not None) > 0
+    assert sum(q.grad.abs().sum() for q in model.condition_encoder.parameters() if q.grad is not None) > 0
+    for m in (model.thinker_painter_translator, model.painter, model.teacher_thinker, model.teacher_encoder):
+        assert all(q.grad is None for q in m.parameters())
+
+    acc = SimpleNamespace(
+        device=torch.device("cuda"), backward=lambda l: l.backward(), clip_grad_norm_=torch.nn.utils.clip_grad_norm_
+    )
+    model.zero_grad()
+    out = model.train_step([batch], acc, model.build_optimizers(1, 100), None, 0)[0]
+    assert out["painter_loss"] > 0 and torch.isfinite(torch.tensor(out["distill_loss"]))

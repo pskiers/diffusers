@@ -28,6 +28,7 @@
 #     _tx0 the thinker's CNN reads the clean target x0 in place of x_t (train.thinker_sees_x0=x_noisy: a
 #     distillation teacher; the painter's input is unchanged); _distX / _distXc distillation students
 #     (mode=thinker_act_distill, no painter in training) of the `_tx0` teacher @15k, blinded / conditioned (_cond iff Xc);
+#     _dpw<w> (with _distX/_distXc) adds w * the painter's loss under the student's steering (train.distill_painter_weight);
 #     _tn/_fp32/_act as for the p16 thinkers below
 # Oracle-screen follow-ups (Sudoku, steering from block 1):
 #   mnist_thinker_uncond_tshift  painter conditioning nulled + training t shifted noisy
@@ -439,11 +440,13 @@ case $RUN in
         distX|distXc) [[ $tok == distX ]] && T=$CLEVR_DIST_X || T=$CLEVR_DIST_XC
                       STAGE2="$STAGE2 mode=thinker_act_distill +train.distill_teacher_checkpoint=$T"
                       STAGE2="$STAGE2 +train.distill_teacher_sees_x0=x_noisy"; TV="${TV}_$tok" ;;
+        dpw[0-9]*) STAGE2="$STAGE2 +train.distill_painter_weight=${tok#dpw}"; TV="${TV}_$tok" ;;
         *) echo "unknown variant '$tok' in $RUN" >&2; exit 1 ;;
       esac
     done
     RUN=clevr_thinker_mmdit_cnn$TV
     [[ $TV == *_dist* && $TV != *_act_*dist* ]] && { echo "$RUN: _distX/_distXc need _act before them" >&2; exit 1; }
+    [[ $TV == *_dpw[0-9]* && $TV != *_dist* ]] && { echo "$RUN: _dpw<w> needs _distX/_distXc" >&2; exit 1; }
     [[ $TV =~ _distXc(_|$) && -n $BLIND ]] && { echo "$RUN: _distXc's teacher kept the painter's condition: add _cond" >&2; exit 1; }
     [[ $TV =~ _distX(_|$) && -z $BLIND ]] && { echo "$RUN: _distX's teacher had the painter blinded: drop _cond" >&2; exit 1; }
     clevr_train experiment=clevr_thinker_mmdit_cnn painter.checkpoint=$CLEVR_PAINTER $BLIND $STAGE2 $CLEVR_EVAL ;;
