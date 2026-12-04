@@ -105,6 +105,10 @@
 #                     a teacher reading the solved image (painter's loss) and a student reading the puzzle (w * MSE to
 #                     the teacher's bridged code, teacher side detached); eval reads the puzzle)
 #           _klt<nats> (with _gram<beta>: KL budget, beta adapted from <beta> so the KL sits at <nats> per token)
+#           _epair<w> (with _act ... _tx0: mode=thinker_act_emapair, as _pair<w> but the student matches an EMA copy
+#                      (decay 0.999) of the teacher; teacher and student share weights unless _esep)
+#           _esep (with _epair: separate teacher encoder + thinker, trained only by the painter's loss)
+#           _pred<h> (with _epair: a residual per-token MLP predictor, hidden <h>, on the student's logits)
 #           _hm<margin> (halt-head BCE label margin in absolute loss units, overriding _phh/_nhh's 1e-4; the
 #                        distillation loss is ~70x the UNet painter's, so 1e-4 there labels noise)
 #           _nohalt (halt threshold -1e9: the head never halts, every episode runs n_sup steps)
@@ -314,6 +318,9 @@ case $RUN in
         mix[0-9]*) STAGE2="$STAGE2 +train.thinker_x0_prob=${tok#mix}"; TV="${TV}_$tok" ;;
         pair[0-9]*) STAGE2="$STAGE2 mode=thinker_act_paired +train.pair_match_weight=${tok#pair}"; TV="${TV}_$tok" ;;
         klt[0-9]*) STAGE2="$STAGE2 +train.gram_kl_target=${tok#klt}"; TV="${TV}_$tok" ;;
+        epair[0-9]*) STAGE2="$STAGE2 mode=thinker_act_emapair +train.pair_match_weight=${tok#epair}"; TV="${TV}_$tok" ;;
+        esep) STAGE2="$STAGE2 +train.pair_shared=false"; TV="${TV}_$tok" ;;
+        pred[0-9]*) STAGE2="$STAGE2 +train.pair_predictor_hidden=${tok#pred}"; TV="${TV}_$tok" ;;
         hm[0-9]*) STAGE2="$STAGE2 ++train.act_halt_label_margin=${tok#hm}"; TV="${TV}_$tok" ;;
         nohalt) STAGE2="$STAGE2 train.act_halt_threshold=-1e9"; TV="${TV}_$tok" ;;
         rhalt[0-9]*) STAGE2="$STAGE2 +train.act_random_halt_prob=${tok#rhalt}"; TV="${TV}_$tok" ;;
@@ -352,6 +359,10 @@ case $RUN in
         echo "$RUN: _mix<p> / _pair<w> need _tx0 (the teacher's view)" >&2; exit 1; }
       [[ $TV == *_pair[0-9]* && $TV != *_act_*pair* ]] && { echo "$RUN: _pair<w> needs _act before it" >&2; exit 1; }
       [[ $TV == *_pair[0-9]* && $TV == *_mix[0-9]* ]] && { echo "$RUN: _pair<w> reads both views, not _mix" >&2; exit 1; }
+      [[ $TV == *_epair[0-9]* && ( $TV != *_act_*epair* || $TV != *_tx0* || $TV == *_mix[0-9]* || $TV == *_pair[0-9]* ) ]] && {
+        echo "$RUN: _epair<w> needs _act before it and _tx0, and not _mix / _pair" >&2; exit 1; }
+      [[ ( $TV == *_esep* || $TV == *_pred[0-9]* ) && $TV != *_epair[0-9]* ]] && {
+        echo "$RUN: _esep / _pred<h> need _epair<w>" >&2; exit 1; }
       [[ $TV == *_klt[0-9]* && $TV != *_gram[0-9]* ]] && { echo "$RUN: _klt<nats> needs _gram<beta>" >&2; exit 1; }
       [[ ( $TV == *_hm[0-9]* || $TV == *_nohalt* || $TV == *_rhalt[0-9]* ) && $TV != *_act_* ]] && {
         echo "$RUN: _hm / _nohalt / _rhalt need _act (the halt head)" >&2; exit 1; }

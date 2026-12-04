@@ -124,3 +124,70 @@ def test_gram_kl_budget_moves_beta_toward_the_target():
         assert math.isclose(loss.item(), math.exp(before) * kl, rel_tol=1e-5)  # this step's loss uses the old beta
         assert math.isclose(loss_fn.log_beta.item() - before, 0.01 * (kl - 2.2) / 2.2, rel_tol=1e-4)
         assert (loss_fn.log_beta.item() > before) == rises
+
+
+def _grad_sum(params):
+    return sum(float(p.grad.abs().sum()) for p in params if p.grad is not None)
+
+
+def _ema_pair(extra):
+    model, raw = _build(["mode=thinker_act_emapair", "+train.pair_match_weight=1"] + extra)
+    model.train()
+    for p in model.thinker_painter_translator.parameters():  # past step 0: the zero-init output layers block gradient
+        if p.abs().max() == 0:
+            with torch.no_grad():
+                p.normal_(std=1e-2)
+    torch.manual_seed(0)
+    [d] = model.prep_mb_data([raw], DEV)
+    s = d["sample"]
+    z = lambda th: tuple(x.to(DEV) for x in th.get_initial_states(16))  # noqa: E731
+    return model, s, z
+
+
+def test_emapair_separate_routes_each_loss_to_its_own_network():
+    model, s, z = _ema_pair(["+train.pair_shared=false"])
+    student = list(model.thinker.parameters()) + list(model.condition_encoder.parameters())
+    teacher = list(model.teacher_thinker.parameters()) + list(model.teacher_encoder.parameters())
+    translator = list(model.thinker_painter_translator.parameters())
+
+    painter_loss, _, match, _, _, _, _ = model.pair_step(s, z(model.teacher_thinker), z(model.thinker), z(model.ema_thinker))
+    match.mean().backward()
+    assert _grad_sum(student) > 0 and _grad_sum(teacher) == 0 and _grad_sum(translator) == 0
+    model.zero_grad()
+    painter_loss, _, match, _, _, _, _ = model.pair_step(s, z(model.teacher_thinker), z(model.thinker), z(model.ema_thinker))
+    painter_loss.backward()
+    assert _grad_sum(teacher) > 0 and _grad_sum(translator) > 0 and _grad_sum(student) == 0
+    assert all(p.grad is None for p in list(model.ema_thinker.parameters()) + list(model.ema_encoder.parameters()))
+
+    # every trainable parameter sits in exactly one optimizer; the EMA teacher in none
+    ids = [id(p) for o in model.build_optimizers(1, 100) for g in o.optimizer.param_groups for p in g["params"]]
+    halt = {id(p) for th in (model.thinker, model.teacher_thinker) for p in th.halt_head.parameters()}
+    trainable = {id(p) for p in model.parameters() if p.requires_grad and id(p) not in halt}
+    trainable -= {id(p) for p in model.painter.parameters()}
+    assert len(ids) == len(set(ids)) and set(ids) == trainable
+
+
+def test_emapair_update_moves_the_target_by_one_minus_decay():
+    model, s, z = _ema_pair(["+train.pair_shared=false"])
+    with torch.no_grad():
+        for p in model.teacher_thinker.parameters():
+            p.add_(1.0)
+    gap = [(pt - pe).clone() for pt, pe in zip(model.teacher_thinker.parameters(), model.ema_thinker.parameters())]
+    before = [pe.clone() for pe in model.ema_thinker.parameters()]
+    model.update_ema()
+    for g, b, pe in zip(gap, before, model.ema_thinker.parameters()):
+        assert torch.allclose(pe - b, (1 - 0.999) * g, atol=1e-6)
+
+
+def test_emapair_shared_predictor_and_null_steering():
+    model, s, z = _ema_pair(["+train.pair_predictor_hidden=32"])
+    assert not hasattr(model, "teacher_thinker")
+    x = torch.randn(4, 81, model.thinker.vocab_size, device=DEV)
+    assert torch.equal(model.predictor(x), x)  # starts as the identity
+    with torch.no_grad():
+        model.predictor.down.weight.normal_()
+    assert model.predictor(torch.zeros_like(x)).abs().max() == 0  # zero logits (null steering) stay zero
+    _, _, match, _, _, _, _ = model.pair_step(s, z(model.thinker), z(model.thinker), z(model.ema_thinker))
+    match.mean().backward()
+    assert _grad_sum(model.predictor.parameters()) > 0 and _grad_sum(model.thinker.parameters()) > 0
+    assert _grad_sum(model.thinker_painter_translator.parameters()) == 0

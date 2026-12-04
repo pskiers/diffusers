@@ -281,6 +281,37 @@ def build_model(cfg: DictConfig, scheduler) -> BaseModel:
             match_weight=float(cfg.train.pair_match_weight),
         )
 
+    if mode == "thinker_act_emapair":
+        # thinker_act_paired with an EMA teacher as the student's target (train.pair_ema_decay); teacher and student
+        # shared (train.pair_shared, default) or separate; optional student predictor (train.pair_predictor_hidden).
+        # See models/ema_paired_thinkers.py.
+        from models.ema_paired_thinkers import ThinkerFrozenPainterEmaPairedACT
+
+        hidden = cfg.train.get("pair_predictor_hidden")
+        return ThinkerFrozenPainterEmaPairedACT(
+            thinker=cfg.thinker,
+            painter=cfg.painter,
+            train_cfg=train_cfg,
+            eval_cfg=eval_cfg,
+            condition_encoder=cfg.condition_encoder,
+            loss=cfg.loss,
+            thinker_painter_translator=cfg.translator,
+            eval_callbacks=_eval_callback_cfgs(cfg),
+            scheduler=scheduler,
+            sampling_pipeline=sampling,
+            halt_threshold=float(cfg.train.get("act_halt_threshold", 0.0)),
+            halt_exploration_prob=float(cfg.train.get("act_halt_exploration_prob", 0.1)),
+            continue_bias_init=float(cfg.train.get("act_continue_bias_init", 1.0)),
+            halt_label_margin=(
+                float(cfg.train.act_halt_label_margin) if cfg.train.get("act_halt_label_margin") is not None else None
+            ),
+            halt_lookahead=bool(cfg.train.get("act_halt_lookahead", True)),
+            match_weight=float(cfg.train.pair_match_weight),
+            ema_decay=float(cfg.train.get("pair_ema_decay", 0.999)),
+            shared=bool(cfg.train.get("pair_shared", True)),
+            predictor_hidden=int(hidden) if hidden is not None else None,
+        )
+
     if mode == "thinker_act":
         # Same wiring as thinker_base, but ThinkerFrozenPainterACT replaces
         # the fixed-n_sup deep-supervision loop with real ACT-style
