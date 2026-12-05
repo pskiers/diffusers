@@ -150,11 +150,11 @@ def test_emapair_separate_routes_each_loss_to_its_own_network():
     teacher = list(model.teacher_thinker.parameters()) + list(model.teacher_encoder.parameters())
     translator = list(model.thinker_painter_translator.parameters())
 
-    painter_loss, _, match, _, _, _, _ = model.pair_step(s, z(model.teacher_thinker), z(model.thinker), z(model.ema_thinker))
+    painter_loss, _, match, *_ = model.pair_step(s, z(model.teacher_thinker), z(model.thinker), z(model.ema_thinker))
     match.mean().backward()
     assert _grad_sum(student) > 0 and _grad_sum(teacher) == 0 and _grad_sum(translator) == 0
     model.zero_grad()
-    painter_loss, _, match, _, _, _, _ = model.pair_step(s, z(model.teacher_thinker), z(model.thinker), z(model.ema_thinker))
+    painter_loss, _, match, *_ = model.pair_step(s, z(model.teacher_thinker), z(model.thinker), z(model.ema_thinker))
     painter_loss.backward()
     assert _grad_sum(teacher) > 0 and _grad_sum(translator) > 0 and _grad_sum(student) == 0
     assert all(p.grad is None for p in list(model.ema_thinker.parameters()) + list(model.ema_encoder.parameters()))
@@ -187,7 +187,21 @@ def test_emapair_shared_predictor_and_null_steering():
     with torch.no_grad():
         model.predictor.down.weight.normal_()
     assert model.predictor(torch.zeros_like(x)).abs().max() == 0  # zero logits (null steering) stay zero
-    _, _, match, _, _, _, _ = model.pair_step(s, z(model.thinker), z(model.thinker), z(model.ema_thinker))
+    _, _, match, *_ = model.pair_step(s, z(model.thinker), z(model.thinker), z(model.ema_thinker))
     match.mean().backward()
     assert _grad_sum(model.predictor.parameters()) > 0 and _grad_sum(model.thinker.parameters()) > 0
     assert _grad_sum(model.thinker_painter_translator.parameters()) == 0
+
+
+def test_emapair_commitment_trains_only_the_teacher():
+    model, s, z = _ema_pair(["+train.pair_shared=false", "+train.pair_commit_weight=0.1"])
+    assert model.commit_weight == 0.1
+    student = list(model.thinker.parameters()) + list(model.condition_encoder.parameters())
+    teacher = list(model.teacher_thinker.parameters()) + list(model.teacher_encoder.parameters())
+    *_, commit = model.pair_step(s, z(model.teacher_thinker), z(model.thinker), z(model.ema_thinker))
+    assert commit.shape == (16,) and commit.mean() > 0
+    commit.mean().backward()
+    assert _grad_sum(teacher) > 0 and _grad_sum(student) == 0
+    assert _grad_sum(model.thinker_painter_translator.parameters()) == 0  # bridge affine detached
+    with pytest.raises(ValueError):
+        _build(["mode=thinker_act_emapair", "+train.pair_match_weight=1", "+train.pair_commit_weight=0.1"])

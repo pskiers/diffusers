@@ -110,6 +110,8 @@
 #                      (decay 0.999) of the teacher; teacher and student share weights unless _esep)
 #           _esep (with _epair: separate teacher encoder + thinker, trained only by the painter's loss)
 #           _pred<h> (with _epair: a residual per-token MLP predictor, hidden <h>, on the student's logits)
+#           _cm<β> (with _esep: adds β * MSE(teacher code, detached student code) to the teacher's loss, so the
+#                   teacher pays for code the student cannot reproduce)
 #           _hm<margin> (halt-head BCE label margin in absolute loss units, overriding _phh/_nhh's 1e-4; the
 #                        distillation loss is ~70x the UNet painter's, so 1e-4 there labels noise)
 #           _nohalt (halt threshold -1e9: the head never halts, every episode runs n_sup steps)
@@ -322,6 +324,7 @@ case $RUN in
         epair[0-9]*) STAGE2="$STAGE2 mode=thinker_act_emapair +train.pair_match_weight=${tok#epair}"; TV="${TV}_$tok" ;;
         esep) STAGE2="$STAGE2 +train.pair_shared=false"; TV="${TV}_$tok" ;;
         pred[0-9]*) STAGE2="$STAGE2 +train.pair_predictor_hidden=${tok#pred}"; TV="${TV}_$tok" ;;
+        cm[0-9]*) STAGE2="$STAGE2 +train.pair_commit_weight=${tok#cm}"; TV="${TV}_$tok" ;;
         hm[0-9]*) STAGE2="$STAGE2 ++train.act_halt_label_margin=${tok#hm}"; TV="${TV}_$tok" ;;
         nohalt) STAGE2="$STAGE2 train.act_halt_threshold=-1e9"; TV="${TV}_$tok" ;;
         rhalt[0-9]*) STAGE2="$STAGE2 +train.act_random_halt_prob=${tok#rhalt}"; TV="${TV}_$tok" ;;
@@ -364,6 +367,7 @@ case $RUN in
         echo "$RUN: _epair<w> needs _act before it and _tx0, and not _mix / _pair" >&2; exit 1; }
       [[ ( $TV == *_esep* || $TV == *_pred[0-9]* ) && $TV != *_epair[0-9]* ]] && {
         echo "$RUN: _esep / _pred<h> need _epair<w>" >&2; exit 1; }
+      [[ $TV == *_cm[0-9]* && $TV != *_esep* ]] && { echo "$RUN: _cm<β> needs _esep" >&2; exit 1; }
       [[ $TV == *_klt[0-9]* && $TV != *_gram[0-9]* ]] && { echo "$RUN: _klt<nats> needs _gram<beta>" >&2; exit 1; }
       [[ ( $TV == *_hm[0-9]* || $TV == *_nohalt* || $TV == *_rhalt[0-9]* ) && $TV != *_act_* ]] && {
         echo "$RUN: _hm / _nohalt / _rhalt need _act (the halt head)" >&2; exit 1; }

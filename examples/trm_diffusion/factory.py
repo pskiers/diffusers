@@ -284,7 +284,8 @@ def build_model(cfg: DictConfig, scheduler) -> BaseModel:
 
     if mode == "thinker_act_emapair":
         # thinker_act_paired with an EMA teacher as the student's target (train.pair_ema_decay); teacher and student
-        # shared (train.pair_shared, default) or separate; optional student predictor (train.pair_predictor_hidden).
+        # shared (train.pair_shared, default) or separate; optional student predictor (train.pair_predictor_hidden);
+        # separate only: teacher commitment to the student's code (train.pair_commit_weight).
         # See models/ema_paired_thinkers.py.
         from models.ema_paired_thinkers import ThinkerFrozenPainterEmaPairedACT
 
@@ -311,6 +312,7 @@ def build_model(cfg: DictConfig, scheduler) -> BaseModel:
             ema_decay=float(cfg.train.get("pair_ema_decay", 0.999)),
             shared=bool(cfg.train.get("pair_shared", True)),
             predictor_hidden=int(hidden) if hidden is not None else None,
+            commit_weight=float(cfg.train.get("pair_commit_weight", 0.0)),
         )
 
     if mode == "thinker_act":

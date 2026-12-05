@@ -41,13 +41,24 @@ class ThinkerFrozenPainterEmaPairedACT(ThinkerFrozenPainterPairedACT):
         separate encoder + thinker (same architecture and initial weights as the student, its own thinker
         optimizer) that only the painter's loss trains.
     predictor_hidden: hidden width of a LogitPredictor on the student's logits; None = no predictor.
+    commit_weight: separate teacher only: adds commit_weight * the per-cell MSE between the teacher's bridged code
+        and the student's (student side detached) to the teacher's loss, so the teacher pays for code the student
+        cannot reproduce (as VQ-VAE's commitment loss, or the prior-side KL of a VAE). 0 = off.
     """
 
     def __init__(
-        self, *args, ema_decay: float = 0.999, shared: bool = True, predictor_hidden: Optional[int] = None, **kwargs
+        self,
+        *args,
+        ema_decay: float = 0.999,
+        shared: bool = True,
+        predictor_hidden: Optional[int] = None,
+        commit_weight: float = 0.0,
+        **kwargs,
     ):
         super().__init__(*args, **kwargs)
-        self.ema_decay, self.shared = ema_decay, shared
+        if commit_weight > 0 and shared:
+            raise ValueError("commit_weight needs separate teacher and student weights (shared=False)")
+        self.ema_decay, self.shared, self.commit_weight = ema_decay, shared, commit_weight
         if not shared:
             self.teacher_encoder = copy.deepcopy(self.condition_encoder)
             self.teacher_thinker = copy.deepcopy(self.thinker)
@@ -101,7 +112,7 @@ class ThinkerFrozenPainterEmaPairedACT(ThinkerFrozenPainterPairedACT):
         """One reasoning step of the online teacher, the student and the EMA teacher on the same sample.
 
         Returns (painter loss, its loss dict, (B,) matching loss, (B,) painter loss per sample, new teacher,
-        student and EMA teacher (z_H, z_L)).
+        student and EMA teacher (z_H, z_L), (B,) commitment loss: teacher code vs the detached student code).
         """
         b = sample.x_noisy.shape[0]
         mode = self.train_cfg.thinker_sees_x0
@@ -132,7 +143,8 @@ class ThinkerFrozenPainterEmaPairedACT(ThinkerFrozenPainterPairedACT):
         per_sample_painter = (noise_pred.float() - sample.target.float()).pow(2).flatten(1).mean(1).detach()
         student = self.predictor(logits_S) if self.predictor is not None else logits_S
         match = (self.bridge(student) - self.bridge(logits_E)).pow(2).flatten(1).mean(1)
-        return painter_loss, loss_dict, match, per_sample_painter, tuple(z_T), tuple(z_S), tuple(z_E)
+        commit = (self.bridge(logits_T) - self.bridge(student).detach()).pow(2).flatten(1).mean(1)
+        return painter_loss, loss_dict, match, per_sample_painter, tuple(z_T), tuple(z_S), tuple(z_E), commit
 
     def _initial(self, thinker, bsz: int, device) -> tuple:
         return tuple(z.to(device) for z in thinker.get_initial_states(bsz))
@@ -188,11 +200,14 @@ class ThinkerFrozenPainterEmaPairedACT(ThinkerFrozenPainterPairedACT):
                     slot["hist_z"][j] = []
                     slot["hist_loss"][j] = []
 
-            painter_loss, loss_dict, match, per_sample_painter, slot["z_T"], slot["z_S"], slot["z_E"] = (
+            painter_loss, loss_dict, match, per_sample_painter, slot["z_T"], slot["z_S"], slot["z_E"], commit = (
                 self.pair_step(slot["sample"], slot["z_T"], slot["z_S"], slot["z_E"])
             )
-            accelerator.backward((painter_loss + self.match_weight * match.mean()) / K)
-            for k, v in {**loss_dict, "match_loss": match.mean().item(),
+            loss = painter_loss + self.match_weight * match.mean()
+            if self.commit_weight > 0:
+                loss = loss + self.commit_weight * commit.mean()
+            accelerator.backward(loss / K)
+            for k, v in {**loss_dict, "match_loss": match.mean().item(), "commit_loss": commit.mean().item(),
                          "teacher_painter_loss": per_sample_painter.mean().item()}.items():
                 totals[k] = totals.get(k, 0.0) + v
             slot["steps"] = slot["steps"] + 1
