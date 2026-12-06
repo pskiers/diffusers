@@ -229,7 +229,19 @@ def build_model(cfg: DictConfig, scheduler) -> BaseModel:
         # (train.distill_teacher_checkpoint: a `_seex0` run's checkpoint) — see models/distill_thinkers.py.
         from models.distill_thinkers import ThinkerFrozenPainterDistillACT
 
-        return ThinkerFrozenPainterDistillACT(
+        # train.distill_cvae_posterior ("x0" / "teacher_code"): the student also reads a latent z with a
+        # training-only posterior (models/cvae_distill_thinkers.py); unset: the plain distillation student.
+        cls, cvae = ThinkerFrozenPainterDistillACT, {}
+        if cfg.train.get("distill_cvae_posterior") is not None:
+            from models.cvae_distill_thinkers import ThinkerFrozenPainterCVAEDistillACT
+
+            cls = ThinkerFrozenPainterCVAEDistillACT
+            cvae = {
+                "posterior_input": str(cfg.train.distill_cvae_posterior),
+                "kl_weight": float(cfg.train.distill_cvae_kl_weight),
+                "z_dim": int(cfg.train.get("distill_cvae_z_dim", 64)),
+            }
+        return cls(
             thinker=cfg.thinker,
             painter=cfg.painter,
             train_cfg=train_cfg,
@@ -253,6 +265,7 @@ def build_model(cfg: DictConfig, scheduler) -> BaseModel:
             random_halt_prob=(
                 float(cfg.train.act_random_halt_prob) if cfg.train.get("act_random_halt_prob") is not None else None
             ),
+            **cvae,
         )
 
     if mode == "thinker_act_paired":

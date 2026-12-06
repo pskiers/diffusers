@@ -85,6 +85,11 @@ class DataSample:
     ``images``. Set at runtime by ThinkerFrozenPainterBase, never stored in a dataset and
     never read by the painter."""
 
+    thinker_z: Optional[Tensor] = None
+    """A latent vector added to a CVAE distillation student's condition encoding, shape (z_dim,):
+    drawn from the training-only posterior in training, from N(0, I) once per image in eval (kept
+    for every denoising step). Set at runtime, never stored in a dataset, never read by the painter."""
+
     timesteps: Optional[Tensor] = None
     """Diffusion timestep t sampled for this example.  Shape: (), dtype long
     (float in [0, 1] for flow-matching painters, e.g. MiniT2I).

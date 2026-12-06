@@ -131,6 +131,17 @@ class ThinkerFrozenPainterDistillACT(ThinkerFrozenPainterACT):
         per_sample = (pred.float() - sample.target.float()).pow(2).flatten(1).mean(1)
         return per_sample * sample.loss_weight.float() if sample.loss_weight is not None else per_sample
 
+    def student_step(self, slot: dict, sample: DataSample):
+        """One student reasoning step on an ACT slot (keys z_H, z_L, target, steps).
+
+        Returns (logits, z_H, z_L, per-sample distillation loss, per-sample extra loss or None); the extra loss is
+        added to the training loss (and the halt labels) but not to the logged distill_loss.
+        """
+        logits, z_H, z_L = self.thinker.reasoning_step(
+            self._encode_condition(sample), slot["z_H"], slot["z_L"], sample.puzzle_id, timesteps=sample.timesteps
+        )
+        return logits, z_H, z_L, self.distill_loss(logits, slot["target"]), None
+
     def train_step(self, micro_batches, accelerator, optimizers, ema, global_step, **kwargs):
         """ThinkerFrozenPainterACT.train_step with the distillation loss in place of the painter's loss."""
         device = accelerator.device
@@ -189,15 +200,14 @@ class ThinkerFrozenPainterDistillACT(ThinkerFrozenPainterACT):
                     slot["hist_loss"][j] = []
 
             sample = slot["sample"]
-            logits, slot["z_H"], slot["z_L"] = self.thinker.reasoning_step(
-                self._encode_condition(sample), slot["z_H"], slot["z_L"], sample.puzzle_id, timesteps=sample.timesteps
-            )
-            per_sample = self.distill_loss(logits, slot["target"])
+            logits, slot["z_H"], slot["z_L"], per_sample, extra = self.student_step(slot, sample)
             total += per_sample.mean().item()
             if self.painter_weight > 0:
                 p = self.painter_loss(sample, logits)
                 painter_total += p.mean().item()
                 per_sample = per_sample + self.painter_weight * p
+            if extra is not None:
+                per_sample = per_sample + extra
             accelerator.backward(per_sample.mean() / K)
             slot["steps"] = slot["steps"] + 1
 

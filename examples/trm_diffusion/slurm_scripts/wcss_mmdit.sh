@@ -29,6 +29,8 @@
 #     distillation teacher; the painter's input is unchanged); _distX / _distXc distillation students
 #     (mode=thinker_act_distill, no painter in training) of the `_tx0` teacher @15k, blinded / conditioned (_cond iff Xc);
 #     _dpw<w> (with _distX/_distXc) adds w * the painter's loss under the student's steering (train.distill_painter_weight);
+#     _cvx<b> / _cvt<b> (with _distX/_distXc) a CVAE student: latent z (64-d) from a training-only posterior reading x0 /
+#     the teacher's code, KL weight b (train.distill_cvae_*); z ~ N(0, I) per image at sampling;
 #     _tn/_fp32/_act as for the p16 thinkers below
 # Oracle-screen follow-ups (Sudoku, steering from block 1):
 #   mnist_thinker_uncond_tshift  painter conditioning nulled + training t shifted noisy
@@ -445,10 +447,14 @@ case $RUN in
                       STAGE2="$STAGE2 mode=thinker_act_distill +train.distill_teacher_checkpoint=$T"
                       STAGE2="$STAGE2 +train.distill_teacher_sees_x0=x_noisy"; TV="${TV}_$tok" ;;
         dpw[0-9]*) STAGE2="$STAGE2 +train.distill_painter_weight=${tok#dpw}"; TV="${TV}_$tok" ;;
+        cvx[0-9]*) STAGE2="$STAGE2 +train.distill_cvae_posterior=x0 +train.distill_cvae_kl_weight=${tok#cvx}"; TV="${TV}_$tok" ;;
+        cvt[0-9]*) STAGE2="$STAGE2 +train.distill_cvae_posterior=teacher_code +train.distill_cvae_kl_weight=${tok#cvt}"
+                   TV="${TV}_$tok" ;;
         *) echo "unknown variant '$tok' in $RUN" >&2; exit 1 ;;
       esac
     done
     RUN=clevr_thinker_mmdit_cnn$TV
+    [[ $TV =~ _cv[xt][0-9] && $TV != *_dist* ]] && { echo "$RUN: _cvx/_cvt need _distX/_distXc" >&2; exit 1; }
     [[ $TV == *_dist* && $TV != *_act_*dist* ]] && { echo "$RUN: _distX/_distXc need _act before them" >&2; exit 1; }
     [[ $TV == *_dpw[0-9]* && $TV != *_dist* ]] && { echo "$RUN: _dpw<w> needs _distX/_distXc" >&2; exit 1; }
     [[ $TV =~ _distXc(_|$) && -n $BLIND ]] && { echo "$RUN: _distXc's teacher kept the painter's condition: add _cond" >&2; exit 1; }

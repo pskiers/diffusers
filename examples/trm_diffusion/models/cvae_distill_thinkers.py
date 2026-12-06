@@ -1,0 +1,130 @@
+# ABOUTME: Distillation student with a latent z (CVAE): a training-only posterior reads the clean target or the
+# ABOUTME: teacher's code and picks z; at sampling z ~ N(0, I), drawn once per image and kept for every step.
+import copy
+import dataclasses
+
+import torch
+import torch.nn as nn
+from datasets.data_sample import DataSample
+
+from models.distill_thinkers import ThinkerFrozenPainterDistillACT
+from models.sampling import _batch_size_of
+from models.utility_models import TimestepMLP
+
+
+class PosteriorHead(nn.Module):
+    """(B, N, in_dim) tokens and (B,) timesteps -> Gaussian (mu, logvar), each (B, z_dim).
+
+    Every token is projected to token_dim and the tokens are flattened in order (so where each token sits is kept),
+    the timestep embedding is appended, and an MLP outputs the parameters. Its output layer starts at zero: q = N(0, I)
+    = the prior (KL 0) at step 0.
+    """
+
+    def __init__(self, n_tokens: int, in_dim: int, z_dim: int, token_dim: int = 16, hidden: int = 512):
+        super().__init__()
+        self.n_tokens = n_tokens
+        self.token_proj = nn.Linear(in_dim, token_dim)
+        self.temb = TimestepMLP(sin_dim=128, out_dim=hidden)
+        self.mlp = nn.Sequential(
+            nn.Linear(n_tokens * token_dim + hidden, hidden), nn.SiLU(), nn.Linear(hidden, 2 * z_dim)
+        )
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    def forward(self, tokens: torch.Tensor, timesteps: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        assert tokens.dim() == 3 and tokens.shape[1] == self.n_tokens, tokens.shape
+        h = self.token_proj(tokens.float()).flatten(1)
+        mu, logvar = self.mlp(torch.cat([h, self.temb(timesteps)], dim=1)).chunk(2, dim=1)
+        return mu, logvar
+
+
+class ThinkerFrozenPainterCVAEDistillACT(ThinkerFrozenPainterDistillACT):
+    """ThinkerFrozenPainterDistillACT whose student also reads a latent z ∈ R^z_dim.
+
+    The teacher's code depends on the specific x0 (e.g. the CLEVR layout), which the student cannot infer from the
+    prompt and a high-noise x_t, so a deterministic student regresses to the average code over x0s. Here z can carry
+    that choice: z_proj(z) is added to every token of the student's condition encoding (zero-init, so the student
+    starts as the plain distillation student). In training z = mu + sigma * eps from a posterior q(z | input, t), eps
+    drawn once per ACT episode, with loss distill + kl_weight * KL(q || N(0, I)) (KL in nats per sample, summed over
+    z's dimensions). In eval z ~ N(0, I) once per image (with_eval_thinker_x0), the same for every denoising step and
+    for the CFG null pass.
+
+    posterior_input: "x0" (a fresh copy of the student's condition encoder reading the clean target as the teacher
+        does, teacher_sees_x0) or "teacher_code" (the teacher's bridged code, the distillation target). Both also read
+        the sample's timestep.
+    """
+
+    def __init__(self, *args, posterior_input: str, kl_weight: float, z_dim: int = 64, **kwargs):
+        super().__init__(*args, **kwargs)
+        if posterior_input not in ("x0", "teacher_code"):
+            raise ValueError(f"posterior_input must be 'x0' or 'teacher_code', got {posterior_input!r}")
+        self.posterior_input = posterior_input
+        self.kl_weight = kl_weight
+        self.z_dim = z_dim
+        cfg = self.thinker.inner.config
+        self.z_proj = nn.Linear(z_dim, cfg.hidden_size)
+        nn.init.zeros_(self.z_proj.weight)
+        nn.init.zeros_(self.z_proj.bias)
+        if posterior_input == "x0":
+            self.posterior_encoder = copy.deepcopy(self.condition_encoder)
+            in_dim = cfg.hidden_size
+        else:
+            in_dim = self.thinker.vocab_size
+        self.posterior = PosteriorHead(cfg.seq_len, in_dim, z_dim)
+        self._kl_sum, self._kl_n = 0.0, 0
+
+    def get_encoder_params(self) -> list:
+        """The student's condition encoder, z_proj and the posterior (with its encoder for posterior_input=x0)."""
+        extra = [self.z_proj, self.posterior] + ([self.posterior_encoder] if self.posterior_input == "x0" else [])
+        return super().get_encoder_params() + [p for m in extra for p in m.parameters()]
+
+    def _encode_condition(self, sample: DataSample) -> torch.Tensor:
+        enc = super()._encode_condition(sample)
+        if sample.thinker_z is None:
+            raise ValueError(
+                "the CVAE student needs sample.thinker_z (student_step in training, with_eval_thinker_x0)"
+            )
+        assert sample.thinker_z.shape == (enc.shape[0], self.z_dim), sample.thinker_z.shape
+        return enc + self.z_proj(sample.thinker_z.float()).unsqueeze(1).to(enc.dtype)
+
+    def _with_prior_z(self, sample: DataSample) -> DataSample:
+        """sample with thinker_z ~ N(0, I) per image."""
+        z = torch.randn(_batch_size_of(sample), self.z_dim, device=self.z_proj.weight.device)
+        return dataclasses.replace(sample, thinker_z=z)
+
+    def with_eval_thinker_x0(self, sample: DataSample) -> DataSample:
+        """The parent's eval sample (sampling) plus z ~ N(0, I) per image."""
+        return self._with_prior_z(super().with_eval_thinker_x0(sample))
+
+    def _prepare_sample(self, mb: DataSample, device: torch.device) -> DataSample:
+        """The parent's prepared sample (eval_step's validation loss) plus z ~ N(0, I) per image."""
+        return self._with_prior_z(super()._prepare_sample(mb, device))
+
+    def posterior_params(self, slot: dict, sample: DataSample) -> tuple[torch.Tensor, torch.Tensor]:
+        """(B, z_dim) mu and logvar of q(z | posterior input, t) for the slot's samples."""
+        if self.posterior_input == "x0":
+            tokens = self._encode_with(self.posterior_encoder, self.teacher_sample(sample), self.teacher_sees_x0)
+        else:
+            tokens = slot["target"]
+        return self.posterior(tokens, sample.timesteps)
+
+    def student_step(self, slot: dict, sample: DataSample):
+        """The parent's step with z from the posterior; extra loss = kl_weight * KL(q || N(0, I))."""
+        bsz = slot["z_H"].shape[0]
+        fresh_eps = torch.randn(bsz, self.z_dim, device=slot["z_H"].device)
+        new_episode = (slot["steps"] == 0).view(-1, 1)
+        slot["z_eps"] = fresh_eps if "z_eps" not in slot else torch.where(new_episode, fresh_eps, slot["z_eps"])
+        mu, logvar = self.posterior_params(slot, sample)
+        z = mu + (0.5 * logvar).exp() * slot["z_eps"]
+        kl = 0.5 * (mu.pow(2) + logvar.exp() - 1 - logvar).sum(1)
+        logits, z_H, z_L, distill, extra = super().student_step(slot, dataclasses.replace(sample, thinker_z=z))
+        assert extra is None
+        self._kl_sum += kl.mean().item()
+        self._kl_n += 1
+        return logits, z_H, z_L, distill, self.kl_weight * kl
+
+    def train_step(self, *args, **kwargs):
+        losses, lr, global_step = super().train_step(*args, **kwargs)
+        losses["cvae_kl_nats"] = self._kl_sum / self._kl_n
+        self._kl_sum, self._kl_n = 0.0, 0
+        return losses, lr, global_step
