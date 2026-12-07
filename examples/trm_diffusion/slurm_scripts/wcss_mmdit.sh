@@ -108,6 +108,8 @@
 #                    the rest the puzzle; eval reads the puzzle. One stage, painter's loss only)
 #           _cur<n> (curriculum x0 -> x_t: the thinker's CNN reads x0 + lam (x_t - x0) in place of x_t, lam = step / n
 #                    capped at 1, so x0 at step 0 and x_t from step n on; eval reads x_t. Not with _tx0 / _seex0)
+#           _joint (painter trained jointly with the thinker from scratch: no stage-1 checkpoint, the painter stage's
+#                  recipe for its parameters (optim_cfg, grad clip 1, condition dropout 0.1 for CFG), 100k steps as stage 1)
 #           _pair<w> (with _act ... _tx0: mode=thinker_act_paired, one stage: every sample through the same thinker as
 #                     a teacher reading the solved image (painter's loss) and a student reading the puzzle (w * MSE to
 #                     the teacher's bridged code, teacher side detached); eval reads the puzzle)
@@ -274,7 +276,7 @@ case $RUN in
     DIST_PV=""; DIST_COND=""  # the distillation teacher's painter suffix and whether it kept the painter's condition
     BLIND="+train.force_unconditional_painter=true"; NOCOND=0; KV=0; ISDDPM=0
     THINKER_IN="experiment=mnist_thinker_mmdit_cnn"  # CNN over puzzle + x_t (as the working puzzle runs)
-    STEER_TO=""
+    STEER_TO=""; JOINT=""
     for tok in $(echo "${RUN##*_p16}" | tr '_' ' '); do
       case $tok in
         uncond) STAGE1="$STAGE1 painter.label_drop_rate=1.0"; PV="${PV}_$tok" ;;
@@ -326,6 +328,8 @@ case $RUN in
         tx0) STAGE2="$STAGE2 +train.thinker_sees_x0=condition"; TV="${TV}_$tok" ;;
         mix[0-9]*) STAGE2="$STAGE2 +train.thinker_x0_prob=${tok#mix}"; TV="${TV}_$tok" ;;
         cur[0-9]*) STAGE2="$STAGE2 +train.thinker_sees_x0=x_noisy +train.thinker_x0_ramp_steps=${tok#cur}"; TV="${TV}_$tok" ;;
+        joint) JOINT="painter.freeze=false painter.checkpoint=null painter.label_drop_rate=0.1 +train.painter_grad_clip=1.0"
+               JOINT="$JOINT train.num_steps=100000"; TV="${TV}_$tok" ;;
         pair[0-9]*) STAGE2="$STAGE2 mode=thinker_act_paired +train.pair_match_weight=${tok#pair}"; TV="${TV}_$tok" ;;
         klt[0-9]*) STAGE2="$STAGE2 +train.gram_kl_target=${tok#klt}"; TV="${TV}_$tok" ;;
         epair[0-9]*) STAGE2="$STAGE2 mode=thinker_act_emapair +train.pair_match_weight=${tok#epair}"; TV="${TV}_$tok" ;;
@@ -368,6 +372,8 @@ case $RUN in
       [[ $TV == *_seex0* && $TV == *_tx0* ]] && { echo "$RUN: _seex0 and _tx0 are two ways to the same input" >&2; exit 1; }
       [[ $TV == *_cur[0-9]* && ( $TV == *_tx0* || $TV == *_seex0* ) ]] && {
         echo "$RUN: _cur<n> replaces x_t, not with _tx0 / _seex0" >&2; exit 1; }
+      [[ $TV == *_joint* && $TV == *_dist* ]] && {
+        echo "$RUN: _joint trains the painter; _dist<teacher> assumes its frozen one" >&2; exit 1; }
       [[ ( $TV == *_mix[0-9]* || $TV == *_pair[0-9]* ) && $TV != *_tx0* ]] && {
         echo "$RUN: _mix<p> / _pair<w> need _tx0 (the teacher's view)" >&2; exit 1; }
       [[ $TV == *_pair[0-9]* && $TV != *_act_*pair* ]] && { echo "$RUN: _pair<w> needs _act before it" >&2; exit 1; }
@@ -396,7 +402,7 @@ case $RUN in
         painter.steer_from_block=$STEER painter.steer_to_block=${STEER_TO:-null} \
         translator.num_blocks=$(( ${STEER_TO:-$DEPTH} - STEER )) translator.painter_grid=9 \
         translator.hidden_dim=$WIDTH translator.with_timestep_emb=true \
-        $BLIND painter.label_drop_rate=0.0 $MNIST_EVAL
+        $BLIND painter.label_drop_rate=0.0 $JOINT $MNIST_EVAL
     fi ;;
   mnist_thinker_dit_residual_*)
     # bisection: our steering pipeline on the working DiT-direct painter (ResidualSteeredDiTPainter);

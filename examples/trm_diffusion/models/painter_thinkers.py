@@ -758,6 +758,8 @@ class ThinkerFrozenPainterBase(BaseModel):
             accelerator.clip_grad_norm_(self.get_thinker_params(), self.train_cfg.grad_clip)
             if enc_params:
                 accelerator.clip_grad_norm_(enc_params, self.train_cfg.grad_clip)
+            if self.train_cfg.painter_grad_clip is not None and self.get_painter_params():
+                accelerator.clip_grad_norm_(self.get_painter_params(), self.train_cfg.painter_grad_clip)
             lr = apply_lr_and_step(optimizers, global_step)
             global_step += 1
             if ema is not None:
@@ -1159,6 +1161,8 @@ class ThinkerFrozenPainterACT(ThinkerFrozenPainterBase):
         accelerator.clip_grad_norm_(self.get_thinker_params(), self.train_cfg.grad_clip)
         if enc_params:
             accelerator.clip_grad_norm_(enc_params, self.train_cfg.grad_clip)
+        if self.train_cfg.painter_grad_clip is not None and self.get_painter_params():
+            accelerator.clip_grad_norm_(self.get_painter_params(), self.train_cfg.painter_grad_clip)
         lr = apply_lr_and_step(optimizers, global_step)
         global_step += 1
         if ema is not None:

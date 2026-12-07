@@ -108,6 +108,9 @@ class TrainConfig:
     # x0 + lam * (x_t - x0), i.e. x_t's own noise at lam times its level, lam = min(1, step / this),
     # fixed per ACT episode; eval and sampling read x_t. None = off.
     thinker_x0_ramp_steps: Optional[int] = None
+    # Thinker stage with a trainable painter (joint training): clip the painter's gradient norm to this,
+    # apart from the thinker's and the encoder's (the painter stage's own train.grad_clip). None = unclipped.
+    painter_grad_clip: Optional[float] = None
 
 
 @dataclass
