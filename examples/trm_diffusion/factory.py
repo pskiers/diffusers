@@ -123,6 +123,7 @@ def _train_cfg(cfg: DictConfig) -> TrainConfig:
         thinker_checkpoint=tr.get("thinker_checkpoint"),
         thinker_sees_x0=tr.get("thinker_sees_x0"),
         thinker_x0_prob=float(tr.get("thinker_x0_prob", 1.0)),
+        thinker_x0_ramp_steps=int(tr["thinker_x0_ramp_steps"]) if tr.get("thinker_x0_ramp_steps") is not None else None,
     )
 
 

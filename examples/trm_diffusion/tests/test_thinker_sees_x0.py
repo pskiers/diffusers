@@ -159,3 +159,43 @@ def test_clevr_distill_teacher_matches_its_run(tmp_path):
         expected = teacher.thinker_painter_translator._norm(logits_out[-1].float().transpose(1, 2)).transpose(1, 2)
     target = student.teacher_target(s)
     assert torch.allclose(target, expected, atol=1e-4), (target - expected).abs().max()
+
+
+@needs_gpu
+def test_sudoku_x0_to_x_t_curriculum():
+    m, cfg = _build(
+        [
+            "experiment=mnist_thinker_mmdit_cnn",
+            "painter.net.patch_size=16",
+            "mode=thinker_act",
+            "thinker.with_halt_head=true",
+            "+train.thinker_sees_x0=x_noisy",
+            "+train.thinker_x0_ramp_steps=100",
+        ],
+        painter="null",
+    )
+    assert m.painter.objective == "flow"
+    m.train()
+    raw = _batch(cfg, 4)
+    for step, lam in ((0, 0.0), (50, 0.5), (100, 1.0), (300, 1.0)):
+        m._ramp_step = step
+        torch.manual_seed(0)
+        [d] = m.prep_mb_data([raw], DEV)
+        s = d["sample"]
+        t = s.timesteps.view(-1, 1, 1, 1)
+        noise = (s.x_noisy - t * s.images) / (1 - t)  # x_t = t x0 + (1 - t) noise
+        level = lam * (1 - t)  # the thinker's input: the same noise at lam times x_t's level
+        assert torch.allclose(s.thinker_x0, (1 - level) * s.images + level * noise, atol=1e-4), step
+        if lam == 0:
+            assert torch.equal(s.thinker_x0, s.images)
+        if lam == 1:
+            assert torch.allclose(s.thinker_x0, s.x_noisy, atol=1e-6)
+        enc = m._encode_condition(s)
+        direct = m.condition_encoder(s.spatial_conditions, x_noisy=s.thinker_x0, timesteps=s.timesteps).enc_emb
+        assert torch.equal(enc, direct)
+
+    m._ramp_step = None
+    with pytest.raises(RuntimeError, match="does not set the global step"):
+        m.prep_mb_data([raw], DEV)
+    m.eval()  # eval and sampling read x_t
+    assert m._sees_x0_now() is None and m._batch_to_sample(raw, DEV).thinker_x0 is None

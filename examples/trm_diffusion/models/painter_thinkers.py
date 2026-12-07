@@ -91,6 +91,9 @@ class ThinkerFrozenPainterBase(BaseModel):
         painter that keeps its own condition (not blinded) still never sees the answer. None = off.
         train_cfg.thinker_x0_prob < 1: only that fraction of training samples (drawn once per sample, so per ACT
         episode) read the clean target, the rest their usual input; eval and sampling read the usual input.
+        train_cfg.thinker_x0_ramp_steps (with "x_noisy", flow painter): a curriculum from x0 to x_t; the thinker
+        reads x0 + lam * (x_t - x0) (x_t's own noise at lam times its level), lam = min(1, global step / ramp
+        steps), drawn when a sample enters (per ACT episode); eval and sampling read x_t.
 
     train_cfg.steer_grad_unweighted: the thinker's gradient through the painter undoes
         sample.loss_weight, so only the translator trains on the weighted loss
@@ -154,6 +157,12 @@ class ThinkerFrozenPainterBase(BaseModel):
         self.eval_callbacks: list[EvalCallbackBase] = (
             [instantiate(cb) for cb in eval_callbacks] if eval_callbacks else []
         )
+        if getattr(train_cfg, "thinker_x0_ramp_steps", None) is not None:
+            if train_cfg.thinker_sees_x0 != "x_noisy" or train_cfg.thinker_x0_prob != 1.0:
+                raise ValueError("thinker_x0_ramp_steps needs thinker_sees_x0='x_noisy' and thinker_x0_prob 1")
+            if getattr(self.painter, "objective", None) != "flow":
+                raise ValueError("thinker_x0_ramp_steps needs a flow painter (x_t linear in x0 and the noise)")
+        self._ramp_step: Optional[int] = None  # the global step, set by train_step for thinker_x0_ramp_steps
 
     # ── Delegated properties ──────────────────────────────────────────────────
 
@@ -190,8 +199,10 @@ class ThinkerFrozenPainterBase(BaseModel):
         return self._encode_with(self.condition_encoder, sample, self._sees_x0_now())
 
     def _sees_x0_now(self) -> Optional[str]:
-        """train_cfg.thinker_sees_x0, except None in eval when only a fraction of training samples read x0."""
-        if self.train_cfg.thinker_x0_prob < 1.0 and not self.training:
+        """train_cfg.thinker_sees_x0, except None in eval when only a fraction of training samples read x0 or
+        under the x0 -> x_t curriculum."""
+        ramp = getattr(self.train_cfg, "thinker_x0_ramp_steps", None) is not None
+        if (self.train_cfg.thinker_x0_prob < 1.0 or ramp) and not self.training:
             return None
         return self.train_cfg.thinker_sees_x0
 
@@ -243,6 +254,13 @@ class ThinkerFrozenPainterBase(BaseModel):
             reads_x0 = torch.rand(own.shape[0], device=own.device) < self.train_cfg.thinker_x0_prob
             m = reads_x0.view(-1, *[1] * (own.dim() - 1))
             sample = dataclasses.replace(sample, thinker_x0=torch.where(m, sample.thinker_x0, own))
+        ramp_steps = getattr(self.train_cfg, "thinker_x0_ramp_steps", None)
+        if mode is not None and ramp_steps is not None:
+            if self._ramp_step is None:
+                raise RuntimeError("thinker_x0_ramp_steps: this train_step does not set the global step")
+            lam = min(1.0, self._ramp_step / ramp_steps)
+            x0 = sample.thinker_x0
+            sample = dataclasses.replace(sample, thinker_x0=x0 + lam * (sample.x_noisy - x0))
         return sample
 
     # ── Core model methods ────────────────────────────────────────────────────
@@ -261,8 +279,10 @@ class ThinkerFrozenPainterBase(BaseModel):
 
     def with_eval_thinker_x0(self, sample: DataSample) -> DataSample:
         """An eval sample (dataset-range images) with thinker_x0 set under train_cfg.thinker_sees_x0; unchanged
-        when that is off (or only a fraction of training samples read x0: eval reads the usual input)."""
-        if self.train_cfg.thinker_sees_x0 is None or self.train_cfg.thinker_x0_prob < 1.0:
+        when that is off (or only a fraction of training samples read x0, or the x0 -> x_t curriculum: eval reads
+        the usual input)."""
+        ramp = getattr(self.train_cfg, "thinker_x0_ramp_steps", None) is not None
+        if self.train_cfg.thinker_sees_x0 is None or self.train_cfg.thinker_x0_prob < 1.0 or ramp:
             return sample
         if sample.images is None:
             raise ValueError(
@@ -695,6 +715,7 @@ class ThinkerFrozenPainterBase(BaseModel):
     ):
         K = len(micro_batches)
         device = accelerator.device
+        self._ramp_step = global_step
         mb_data = self.prep_mb_data(micro_batches, device)
 
         total_losses: dict[str, float] = {}
@@ -1020,6 +1041,7 @@ class ThinkerFrozenPainterACT(ThinkerFrozenPainterBase):
         device = accelerator.device
         K = len(micro_batches)
         n_sup = self.n_sup
+        self._ramp_step = global_step
 
         if self._act_carry is None:
             self._act_carry = []

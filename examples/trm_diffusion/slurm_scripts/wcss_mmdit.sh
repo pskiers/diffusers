@@ -106,6 +106,8 @@
 #                 painter keeps the puzzle, so it works with _cond; blinded it equals _seex0 up to float rounding)
 #           _mix<p> (with _tx0: only a fraction p of training samples, drawn per ACT episode, read the solved image,
 #                    the rest the puzzle; eval reads the puzzle. One stage, painter's loss only)
+#           _cur<n> (curriculum x0 -> x_t: the thinker's CNN reads x0 + lam (x_t - x0) in place of x_t, lam = step / n
+#                    capped at 1, so x0 at step 0 and x_t from step n on; eval reads x_t. Not with _tx0 / _seex0)
 #           _pair<w> (with _act ... _tx0: mode=thinker_act_paired, one stage: every sample through the same thinker as
 #                     a teacher reading the solved image (painter's loss) and a student reading the puzzle (w * MSE to
 #                     the teacher's bridged code, teacher side detached); eval reads the puzzle)
@@ -323,6 +325,7 @@ case $RUN in
                TV="${TV}_$tok" ;;
         tx0) STAGE2="$STAGE2 +train.thinker_sees_x0=condition"; TV="${TV}_$tok" ;;
         mix[0-9]*) STAGE2="$STAGE2 +train.thinker_x0_prob=${tok#mix}"; TV="${TV}_$tok" ;;
+        cur[0-9]*) STAGE2="$STAGE2 +train.thinker_sees_x0=x_noisy +train.thinker_x0_ramp_steps=${tok#cur}"; TV="${TV}_$tok" ;;
         pair[0-9]*) STAGE2="$STAGE2 mode=thinker_act_paired +train.pair_match_weight=${tok#pair}"; TV="${TV}_$tok" ;;
         klt[0-9]*) STAGE2="$STAGE2 +train.gram_kl_target=${tok#klt}"; TV="${TV}_$tok" ;;
         epair[0-9]*) STAGE2="$STAGE2 mode=thinker_act_emapair +train.pair_match_weight=${tok#epair}"; TV="${TV}_$tok" ;;
@@ -363,6 +366,8 @@ case $RUN in
       [[ $ISDDPM == 0 && $TV == *_tmax60* ]] && { echo "$RUN: _tmax60 needs a _ddpm or _all painter" >&2; exit 1; }
       [[ $TV == *_seex0* && -z $BLIND ]] && { echo "$RUN: _seex0 with _cond would show the painter the answer" >&2; exit 1; }
       [[ $TV == *_seex0* && $TV == *_tx0* ]] && { echo "$RUN: _seex0 and _tx0 are two ways to the same input" >&2; exit 1; }
+      [[ $TV == *_cur[0-9]* && ( $TV == *_tx0* || $TV == *_seex0* ) ]] && {
+        echo "$RUN: _cur<n> replaces x_t, not with _tx0 / _seex0" >&2; exit 1; }
       [[ ( $TV == *_mix[0-9]* || $TV == *_pair[0-9]* ) && $TV != *_tx0* ]] && {
         echo "$RUN: _mix<p> / _pair<w> need _tx0 (the teacher's view)" >&2; exit 1; }
       [[ $TV == *_pair[0-9]* && $TV != *_act_*pair* ]] && { echo "$RUN: _pair<w> needs _act before it" >&2; exit 1; }

@@ -104,6 +104,10 @@ class TrainConfig:
     # With thinker_sees_x0: the fraction of training samples (fixed per ACT episode) that read the
     # clean target; the others read their usual input. Below 1, eval and sampling use the usual input.
     thinker_x0_prob: float = 1.0
+    # With thinker_sees_x0 "x_noisy" (flow painter): a curriculum from x0 to x_t. The thinker reads
+    # x0 + lam * (x_t - x0), i.e. x_t's own noise at lam times its level, lam = min(1, step / this),
+    # fixed per ACT episode; eval and sampling read x_t. None = off.
+    thinker_x0_ramp_steps: Optional[int] = None
 
 
 @dataclass
