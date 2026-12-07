@@ -31,6 +31,8 @@
 #     _dpw<w> (with _distX/_distXc) adds w * the painter's loss under the student's steering (train.distill_painter_weight);
 #     _cvx<b> / _cvt<b> (with _distX/_distXc) a CVAE student: latent z (64-d) from a training-only posterior reading x0 /
 #     the teacher's code, KL weight b (train.distill_cvae_*); z ~ N(0, I) per image at sampling;
+#     _sc steers the painter's condition stream too (translator.steer_cond: the thinker's object tokens onto the
+#     painter's object tokens), _sco the condition stream only (translator.steer_image=false);
 #     _tn/_fp32/_act as for the p16 thinkers below
 # Oracle-screen follow-ups (Sudoku, steering from block 1):
 #   mnist_thinker_uncond_tshift  painter conditioning nulled + training t shifted noisy
@@ -438,6 +440,8 @@ case $RUN in
         fp32) STAGE2="$STAGE2 painter.painter_dtype=null"; TV="${TV}_$tok" ;;
         act) STAGE2="$STAGE2 mode=thinker_act thinker.with_halt_head=true"; TV="${TV}_$tok" ;;
         cond) BLIND=""; TV="${TV}_$tok" ;;
+        sc) STAGE2="$STAGE2 translator.steer_cond=true"; TV="${TV}_$tok" ;;
+        sco) STAGE2="$STAGE2 translator.steer_cond=true translator.steer_image=false"; TV="${TV}_$tok" ;;
         lr[0-9]*) STAGE2="$STAGE2 thinker.optim_cfg.lr=${tok#lr}"; TV="${TV}_$tok" ;;
         wd[0-9]*) STAGE2="$STAGE2 thinker.optim_cfg.weight_decay=${tok#wd}"; TV="${TV}_$tok" ;;
         tx0) STAGE2="$STAGE2 +train.thinker_sees_x0=x_noisy"

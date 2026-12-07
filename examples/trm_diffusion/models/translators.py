@@ -422,7 +422,14 @@ class PainterResidualTranslator(ThinkerPainterTranslatorBase):
     steer_cond: also steer the painter's condition stream from the output tokens
     after the image grid (one per condition token, as PainterHiddenEncoder lays
     them out), with num_blocks - 1 more such projections — a condition residual
-    after the last steered block could not reach the output.
+    after the last steered block could not reach the output. With slice_start,
+    the slice_start leading tokens are the condition tokens instead (e.g.
+    ObjectFeatureEncoderV1's object tokens onto the painter's per-object
+    condition tokens), bridged together with the grid.
+
+    steer_image: False steers the condition stream only (needs steer_cond): no
+    image-stream projections, no image residuals, and only the condition tokens
+    go through the bridge (the grid tokens don't enter its statistics).
 
     hidden_dim: instead of one Linear per block, the IPAdapterTranslator +
     _DirectIPAdapterDiTBlock construction (models/painter_base.py): a shared
@@ -474,11 +481,13 @@ class PainterResidualTranslator(ThinkerPainterTranslatorBase):
         input_noise_std: float = 0.0,
         block_keep_prob: float = 1.0,
         slice_start: int = 0,
+        steer_image: bool = True,
     ):
         super().__init__(grid=grid, bridge_mode=bridge_mode, bridge_channels=in_dim)
-        if steer_cond and slice_start:
-            raise ValueError("steer_cond reads the tokens after the image grid; slice_start drops leading tokens")
+        if not (steer_image or steer_cond):
+            raise ValueError("steer_image=False needs steer_cond=True: nothing would be steered")
         self.slice_start = slice_start
+        self.steer_cond = steer_cond
         self.input_noise_std = input_noise_std
         self.block_keep_prob = block_keep_prob
         self.painter_grid = painter_grid
@@ -494,7 +503,7 @@ class PainterResidualTranslator(ThinkerPainterTranslatorBase):
             nn.init.zeros_(to_out.weight)
             return nn.Sequential(to_v, to_out)
 
-        self.projs = nn.ModuleList(head() for _ in range(num_blocks))
+        self.projs = nn.ModuleList(head() for _ in range(num_blocks)) if steer_image else None
         self.cond_projs = nn.ModuleList(head() for _ in range(num_blocks - 1)) if steer_cond else None
         self.with_timestep_emb = with_timestep_emb
         self.timestep_scale = timestep_scale
@@ -509,7 +518,15 @@ class PainterResidualTranslator(ThinkerPainterTranslatorBase):
         self, trm_output: TRMOutput, timesteps=None, thinker_grad_scale=None, **_
     ) -> BlockResidualSteering:
         g = self._grid
-        tokens = self._bridge_tokens(trm_output.logits[:, self.slice_start :])
+        logits = trm_output.logits
+        if self.steer_cond and self.slice_start:  # grid first, then the leading tokens as the condition tokens
+            logits = torch.cat([logits[:, self.slice_start :], logits[:, : self.slice_start]], dim=1)
+        else:
+            logits = logits[:, self.slice_start :]
+        n_grid = g * g if self.projs is not None else 0
+        if self.projs is None:  # condition only: bridge (and, normalized, take statistics over) the condition tokens
+            logits = logits[:, g * g :]
+        tokens = self._bridge_tokens(logits)
         if thinker_grad_scale is not None and tokens.requires_grad:
             tokens = _ScalePerSampleGrad.apply(tokens, thinker_grad_scale)
         if self.training and self.input_noise_std > 0:
@@ -518,18 +535,22 @@ class PainterResidualTranslator(ThinkerPainterTranslatorBase):
             tokens = self.in_proj(tokens)
         if self.with_timestep_emb:
             tokens = tokens + self.timestep_mlp(timesteps.float() * self.timestep_scale).unsqueeze(1)
-        x = tokens[:, : g * g]
-        b, _, c = x.shape
-        x = x.transpose(1, 2).reshape(b, c, g, g)
-        if self.painter_grid != g:
-            x = F.interpolate(x, size=self.painter_grid, mode="bilinear", align_corners=False)
-        x = x.flatten(2).transpose(1, 2)  # (B, painter_grid², C)
-        residuals = [proj(x) for proj in self.projs]
+        residuals = None
+        if self.projs is not None:
+            x = tokens[:, : g * g]
+            b, _, c = x.shape
+            x = x.transpose(1, 2).reshape(b, c, g, g)
+            if self.painter_grid != g:
+                x = F.interpolate(x, size=self.painter_grid, mode="bilinear", align_corners=False)
+            x = x.flatten(2).transpose(1, 2)  # (B, painter_grid², C)
+            residuals = [proj(x) for proj in self.projs]
         cond_residuals = None
         if self.cond_projs is not None:
-            cond = tokens[:, g * g :]
+            cond = tokens[:, n_grid:]
             cond_residuals = [proj(cond) for proj in self.cond_projs]
         if self.training and self.block_keep_prob < 1:
+            if residuals is None:
+                raise NotImplementedError("block_keep_prob with steer_image=False")
             keep = (torch.rand(b, len(self.projs), 1, 1, device=x.device) < self.block_keep_prob).to(x.dtype)
             residuals = [r * keep[:, i] for i, r in enumerate(residuals)]
             if cond_residuals is not None:

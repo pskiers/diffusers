@@ -162,8 +162,9 @@ class BlockResidualSteering(ThinkerSteering):
     the image token stream after each steered block, and optionally one to the
     condition token stream."""
 
-    block_residuals: list
-    """Per steered block, (B, L_img, D) added to its image-token output."""
+    block_residuals: Optional[list]
+    """Per steered block, (B, L_img, D) added to its image-token output; None when only the condition stream is
+    steered."""
 
     cond_block_residuals: Optional[list] = None
     """Per steered block but the last, (B, L_cond, D) added to its
