@@ -33,6 +33,7 @@
 #     the teacher's code, KL weight b (train.distill_cvae_*); z ~ N(0, I) per image at sampling;
 #     _sc steers the painter's condition stream too (translator.steer_cond: the thinker's object tokens onto the
 #     painter's object tokens), _sco the condition stream only (translator.steer_image=false);
+#     _joint the painter trained jointly with the thinker from scratch (as the p16 _joint below), 200k steps;
 #     _tn/_fp32/_act as for the p16 thinkers below
 # Oracle-screen follow-ups (Sudoku, steering from block 1):
 #   mnist_thinker_uncond_tshift  painter conditioning nulled + training t shifted noisy
@@ -110,6 +111,9 @@
 #                    capped at 1, so x0 at step 0 and x_t from step n on; eval reads x_t. Not with _tx0 / _seex0)
 #           _joint (painter trained jointly with the thinker from scratch: no stage-1 checkpoint, the painter stage's
 #                  recipe for its parameters (optim_cfg, grad clip 1, condition dropout 0.1 for CFG), 100k steps as stage 1)
+#           _jointpt (as _joint, but the painter starts from its stage-1 checkpoint; fresh thinker)
+#           _jointw (as _jointpt, but every weight from the two-stage _cond_act run @10k, whose thinker learned
+#                   nothing: a thinker-only warm-up before joint training; only mnist_thinker_p16_cond_act_jointw)
 #           _pair<w> (with _act ... _tx0: mode=thinker_act_paired, one stage: every sample through the same thinker as
 #                     a teacher reading the solved image (painter's loss) and a student reading the puzzle (w * MSE to
 #                     the teacher's bridged code, teacher side detached); eval reads the puzzle)
@@ -188,6 +192,7 @@ DIST_A=runs/mnist_thinker_mmdit_p16_all_fp32_act_seex0_chain_temb/checkpoint_ste
 DIST_B=runs/mnist_thinker_mmdit_p16_all_fp32_act_tn2_seex0_chain_temb/checkpoint_step-5000.pt
 DIST_X=runs/mnist_thinker_mmdit_p16_act_tx0_chain_temb/checkpoint_step-5000.pt
 DIST_XC=runs/mnist_thinker_mmdit_p16_cond_act_tx0_chain_temb/checkpoint_step-5000.pt
+WARM_COND=runs/mnist_thinker_mmdit_p16_cond_act_chain_temb/checkpoint_step-10000.pt
 CLEVR_DIST_X=runs/clevr_thinker_mmdit_cnn_tn1_act_lr5e-5_wd0.6_tx0/checkpoint_step-15000.pt
 CLEVR_DIST_XC=runs/clevr_thinker_mmdit_cnn_cond_tn1_act_lr5e-5_wd0.6_tx0/checkpoint_step-15000.pt
 MNIST_EVAL="eval.eval_every=5000 eval_callbacks.0.num_samples=1024"
@@ -330,6 +335,9 @@ case $RUN in
         cur[0-9]*) STAGE2="$STAGE2 +train.thinker_sees_x0=x_noisy +train.thinker_x0_ramp_steps=${tok#cur}"; TV="${TV}_$tok" ;;
         joint) JOINT="painter.freeze=false painter.checkpoint=null painter.label_drop_rate=0.1 +train.painter_grad_clip=1.0"
                JOINT="$JOINT train.num_steps=100000"; TV="${TV}_$tok" ;;
+        jointpt|jointw) JOINT="painter.freeze=false painter.label_drop_rate=0.1 +train.painter_grad_clip=1.0"
+                        JOINT="$JOINT train.num_steps=100000"
+                        [[ $tok == jointw ]] && JOINT="$JOINT +train.init_checkpoint=$WARM_COND"; TV="${TV}_$tok" ;;
         pair[0-9]*) STAGE2="$STAGE2 mode=thinker_act_paired +train.pair_match_weight=${tok#pair}"; TV="${TV}_$tok" ;;
         klt[0-9]*) STAGE2="$STAGE2 +train.gram_kl_target=${tok#klt}"; TV="${TV}_$tok" ;;
         epair[0-9]*) STAGE2="$STAGE2 mode=thinker_act_emapair +train.pair_match_weight=${tok#epair}"; TV="${TV}_$tok" ;;
@@ -374,6 +382,8 @@ case $RUN in
         echo "$RUN: _cur<n> replaces x_t, not with _tx0 / _seex0" >&2; exit 1; }
       [[ $TV == *_joint* && $TV == *_dist* ]] && {
         echo "$RUN: _joint trains the painter; _dist<teacher> assumes its frozen one" >&2; exit 1; }
+      [[ $TV == *_jointw* && "$PV$TV" != _cond_act_jointw ]] && {
+        echo "$RUN: _jointw warm-starts from ..._p16_cond_act @10k: only mnist_thinker_p16_cond_act_jointw" >&2; exit 1; }
       [[ ( $TV == *_mix[0-9]* || $TV == *_pair[0-9]* ) && $TV != *_tx0* ]] && {
         echo "$RUN: _mix<p> / _pair<w> need _tx0 (the teacher's view)" >&2; exit 1; }
       [[ $TV == *_pair[0-9]* && $TV != *_act_*pair* ]] && { echo "$RUN: _pair<w> needs _act before it" >&2; exit 1; }
@@ -453,6 +463,8 @@ case $RUN in
         cond) BLIND=""; TV="${TV}_$tok" ;;
         sc) STAGE2="$STAGE2 translator.steer_cond=true"; TV="${TV}_$tok" ;;
         sco) STAGE2="$STAGE2 translator.steer_cond=true translator.steer_image=false"; TV="${TV}_$tok" ;;
+        joint) STAGE2="$STAGE2 painter.freeze=false painter.checkpoint=null painter.label_drop_rate=0.1"
+               STAGE2="$STAGE2 +train.painter_grad_clip=1.0 train.num_steps=200000"; TV="${TV}_$tok" ;;
         lr[0-9]*) STAGE2="$STAGE2 thinker.optim_cfg.lr=${tok#lr}"; TV="${TV}_$tok" ;;
         wd[0-9]*) STAGE2="$STAGE2 thinker.optim_cfg.weight_decay=${tok#wd}"; TV="${TV}_$tok" ;;
         tx0) STAGE2="$STAGE2 +train.thinker_sees_x0=x_noisy"
@@ -474,6 +486,7 @@ case $RUN in
     [[ $TV == *_dpw[0-9]* && $TV != *_dist* ]] && { echo "$RUN: _dpw<w> needs _distX/_distXc" >&2; exit 1; }
     [[ $TV =~ _distXc(_|$) && -n $BLIND ]] && { echo "$RUN: _distXc's teacher kept the painter's condition: add _cond" >&2; exit 1; }
     [[ $TV =~ _distX(_|$) && -z $BLIND ]] && { echo "$RUN: _distX's teacher had the painter blinded: drop _cond" >&2; exit 1; }
+    [[ $TV == *_joint* && $TV == *_dist* ]] && { echo "$RUN: _joint trains the painter; _dist assumes its frozen one" >&2; exit 1; }
     clevr_train experiment=clevr_thinker_mmdit_cnn painter.checkpoint=$CLEVR_PAINTER $BLIND $STAGE2 $CLEVR_EVAL ;;
   *)
     echo "unknown run '$RUN' (see the header of $0)" >&2; exit 1 ;;

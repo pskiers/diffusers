@@ -170,6 +170,15 @@ def main(cfg: DictConfig):
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
         logger.info(f"Model parameters: {n_params:,}")
 
+    # train.init_checkpoint (opt-in): every weight from a checkpoint of the same model (e.g. a frozen-painter
+    # thinker-stage run, to train jointly from there); unlike a resume, optimizers, EMA and the step count start fresh
+    init_path = cfg.train.get("init_checkpoint")
+    if init_path:
+        init_state = torch.load(init_path, map_location="cpu", weights_only=True)["model_state"]
+        model.load_state_dict(strip_compiled_prefix(init_state))
+        if accelerator.is_main_process:
+            logger.info(f"Initialized every weight from {init_path}")
+
     # ── torch.compile (opt-in) ────────────────────────────────────────────────
     # Compile submodules individually to avoid tracing the Python-level n_sup /
     # H_cycles / L_cycles loops (dynamic control flow defeats fullgraph compile).
