@@ -38,13 +38,33 @@ class PosteriorHead(nn.Module):
         return mu, logvar
 
 
+class PerTokenZDecoder(nn.Module):
+    """(B, z_dim) -> (B, n_tokens, out_dim): one offset per token from a single z.
+
+    An MLP maps z to a token_dim code for every token (its own output units per token, so each token reads z
+    differently), and a Linear shared across tokens maps each code to out_dim. That Linear starts at zero: all offsets
+    are 0 at step 0.
+    """
+
+    def __init__(self, z_dim: int, n_tokens: int, out_dim: int, token_dim: int = 32, hidden: int = 512):
+        super().__init__()
+        self.n_tokens, self.token_dim = n_tokens, token_dim
+        self.mlp = nn.Sequential(nn.Linear(z_dim, hidden), nn.SiLU(), nn.Linear(hidden, n_tokens * token_dim))
+        self.out = nn.Linear(token_dim, out_dim)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        return self.out(self.mlp(z).view(z.shape[0], self.n_tokens, self.token_dim))
+
+
 class ThinkerFrozenPainterCVAEDistillACT(ThinkerFrozenPainterDistillACT):
     """ThinkerFrozenPainterDistillACT whose student also reads a latent z ∈ R^z_dim.
 
     The teacher's code depends on the specific x0 (e.g. the CLEVR layout), which the student cannot infer from the
     prompt and a high-noise x_t, so a deterministic student regresses to the average code over x0s. Here z can carry
-    that choice: z_proj(z) is added to every token of the student's condition encoding (zero-init, so the student
-    starts as the plain distillation student). In training z = mu + sigma * eps from a posterior q(z | input, t), eps
+    that choice: z_proj(z) is added to the student's condition encoding (zero-init, so the student starts as the
+    plain distillation student). In training z = mu + sigma * eps from a posterior q(z | input, t), eps
     drawn once per ACT episode, with loss distill + kl_weight * KL(q || N(0, I)) (KL in nats per sample, summed over
     z's dimensions). In eval z ~ N(0, I) once per image (with_eval_thinker_x0), the same for every denoising step and
     for the CFG null pass.
@@ -52,9 +72,20 @@ class ThinkerFrozenPainterCVAEDistillACT(ThinkerFrozenPainterDistillACT):
     posterior_input: "x0" (a fresh copy of the student's condition encoder reading the clean target as the teacher
         does, teacher_sees_x0) or "teacher_code" (the teacher's bridged code, the distillation target). Both also read
         the sample's timestep.
+    z_decoder: "global" (z_proj = one Linear: the same offset on every token) or "per_token" (PerTokenZDecoder with
+        token_dim z_token_dim: each token gets its own offset from the same z).
     """
 
-    def __init__(self, *args, posterior_input: str, kl_weight: float, z_dim: int = 64, **kwargs):
+    def __init__(
+        self,
+        *args,
+        posterior_input: str,
+        kl_weight: float,
+        z_dim: int = 64,
+        z_decoder: str = "global",
+        z_token_dim: int = 32,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         if posterior_input not in ("x0", "teacher_code"):
             raise ValueError(f"posterior_input must be 'x0' or 'teacher_code', got {posterior_input!r}")
@@ -62,9 +93,15 @@ class ThinkerFrozenPainterCVAEDistillACT(ThinkerFrozenPainterDistillACT):
         self.kl_weight = kl_weight
         self.z_dim = z_dim
         cfg = self.thinker.inner.config
-        self.z_proj = nn.Linear(z_dim, cfg.hidden_size)
-        nn.init.zeros_(self.z_proj.weight)
-        nn.init.zeros_(self.z_proj.bias)
+        if z_decoder == "global":
+            self.z_proj = nn.Linear(z_dim, cfg.hidden_size)
+            nn.init.zeros_(self.z_proj.weight)
+            nn.init.zeros_(self.z_proj.bias)
+        elif z_decoder == "per_token":
+            self.z_proj = PerTokenZDecoder(z_dim, cfg.seq_len, cfg.hidden_size, token_dim=z_token_dim)
+        else:
+            raise ValueError(f"z_decoder must be 'global' or 'per_token', got {z_decoder!r}")
+        self.z_decoder = z_decoder
         if posterior_input == "x0":
             self.posterior_encoder = copy.deepcopy(self.condition_encoder)
             in_dim = cfg.hidden_size
@@ -85,11 +122,15 @@ class ThinkerFrozenPainterCVAEDistillACT(ThinkerFrozenPainterDistillACT):
                 "the CVAE student needs sample.thinker_z (student_step in training, with_eval_thinker_x0)"
             )
         assert sample.thinker_z.shape == (enc.shape[0], self.z_dim), sample.thinker_z.shape
-        return enc + self.z_proj(sample.thinker_z.float()).unsqueeze(1).to(enc.dtype)
+        offset = self.z_proj(sample.thinker_z.float())
+        if self.z_decoder == "global":
+            offset = offset.unsqueeze(1)
+        assert offset.shape[1:] in ((1, enc.shape[2]), enc.shape[1:]), (offset.shape, enc.shape)
+        return enc + offset.to(enc.dtype)
 
     def _with_prior_z(self, sample: DataSample) -> DataSample:
         """sample with thinker_z ~ N(0, I) per image."""
-        z = torch.randn(_batch_size_of(sample), self.z_dim, device=self.z_proj.weight.device)
+        z = torch.randn(_batch_size_of(sample), self.z_dim, device=next(self.z_proj.parameters()).device)
         return dataclasses.replace(sample, thinker_z=z)
 
     def with_eval_thinker_x0(self, sample: DataSample) -> DataSample:

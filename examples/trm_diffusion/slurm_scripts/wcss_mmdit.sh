@@ -30,7 +30,10 @@
 #     (mode=thinker_act_distill, no painter in training) of the `_tx0` teacher @15k, blinded / conditioned (_cond iff Xc);
 #     _dpw<w> (with _distX/_distXc) adds w * the painter's loss under the student's steering (train.distill_painter_weight);
 #     _cvx<b> / _cvt<b> (with _distX/_distXc) a CVAE student: latent z (64-d) from a training-only posterior reading x0 /
-#     the teacher's code, KL weight b (train.distill_cvae_*); z ~ N(0, I) per image at sampling;
+#     the teacher's code, KL weight b (train.distill_cvae_*); z ~ N(0, I) per image at sampling; _zt (with _cvx/_cvt)
+#     decodes z into one offset per token (train.distill_cvae_z_decoder=per_token) instead of one shared offset;
+#     _dw<w> (with _distX/_distXc) weights the distillation loss by w (train.distill_weight): _dw0 _dpw1 = the
+#     painter's loss alone, the teacher still feeding _cvt's posterior;
 #     _sc steers the painter's condition stream too (translator.steer_cond: the thinker's object tokens onto the
 #     painter's object tokens), _sco the condition stream only (translator.steer_image=false);
 #     _joint the painter trained jointly with the thinker from scratch (as the p16 _joint below), 200k steps;
@@ -477,6 +480,8 @@ case $RUN in
         cvx[0-9]*) STAGE2="$STAGE2 +train.distill_cvae_posterior=x0 +train.distill_cvae_kl_weight=${tok#cvx}"; TV="${TV}_$tok" ;;
         cvt[0-9]*) STAGE2="$STAGE2 +train.distill_cvae_posterior=teacher_code +train.distill_cvae_kl_weight=${tok#cvt}"
                    TV="${TV}_$tok" ;;
+        zt) STAGE2="$STAGE2 +train.distill_cvae_z_decoder=per_token"; TV="${TV}_$tok" ;;
+        dw[0-9]*) STAGE2="$STAGE2 +train.distill_weight=${tok#dw}"; TV="${TV}_$tok" ;;
         *) echo "unknown variant '$tok' in $RUN" >&2; exit 1 ;;
       esac
     done
@@ -484,6 +489,8 @@ case $RUN in
     [[ $TV =~ _cv[xt][0-9] && $TV != *_dist* ]] && { echo "$RUN: _cvx/_cvt need _distX/_distXc" >&2; exit 1; }
     [[ $TV == *_dist* && $TV != *_act_*dist* ]] && { echo "$RUN: _distX/_distXc need _act before them" >&2; exit 1; }
     [[ $TV == *_dpw[0-9]* && $TV != *_dist* ]] && { echo "$RUN: _dpw<w> needs _distX/_distXc" >&2; exit 1; }
+    [[ $TV == *_zt* && ! $TV =~ _cv[xt][0-9] ]] && { echo "$RUN: _zt needs _cvx<b> / _cvt<b>" >&2; exit 1; }
+    [[ $TV =~ _dw0(_|$) && $TV != *_dpw[0-9]* ]] && { echo "$RUN: _dw0 needs _dpw<w> (else nothing is trained)" >&2; exit 1; }
     [[ $TV =~ _distXc(_|$) && -n $BLIND ]] && { echo "$RUN: _distXc's teacher kept the painter's condition: add _cond" >&2; exit 1; }
     [[ $TV =~ _distX(_|$) && -z $BLIND ]] && { echo "$RUN: _distX's teacher had the painter blinded: drop _cond" >&2; exit 1; }
     [[ $TV == *_joint* && $TV == *_dist* ]] && { echo "$RUN: _joint trains the painter; _dist assumes its frozen one" >&2; exit 1; }

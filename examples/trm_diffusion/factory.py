@@ -242,6 +242,8 @@ def build_model(cfg: DictConfig, scheduler) -> BaseModel:
                 "posterior_input": str(cfg.train.distill_cvae_posterior),
                 "kl_weight": float(cfg.train.distill_cvae_kl_weight),
                 "z_dim": int(cfg.train.get("distill_cvae_z_dim", 64)),
+                "z_decoder": str(cfg.train.get("distill_cvae_z_decoder", "global")),
+                "z_token_dim": int(cfg.train.get("distill_cvae_z_token_dim", 32)),
             }
         return cls(
             thinker=cfg.thinker,
@@ -264,6 +266,7 @@ def build_model(cfg: DictConfig, scheduler) -> BaseModel:
             teacher_checkpoint=str(cfg.train.distill_teacher_checkpoint),
             teacher_sees_x0=str(cfg.train.get("distill_teacher_sees_x0", "condition")),
             painter_weight=float(cfg.train.get("distill_painter_weight", 0.0)),
+            distill_weight=float(cfg.train.get("distill_weight", 1.0)),
             random_halt_prob=(
                 float(cfg.train.act_random_halt_prob) if cfg.train.get("act_random_halt_prob") is not None else None
             ),

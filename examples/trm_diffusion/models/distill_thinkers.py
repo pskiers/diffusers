@@ -47,6 +47,8 @@ class ThinkerFrozenPainterDistillACT(ThinkerFrozenPainterACT):
         step, and the loss per sample is the distillation loss + painter_weight * the painter's loss (per-sample MSE
         to the painter's target, times sample.loss_weight when set), so steering that hurts the painter is penalized.
         The halt head is then labeled from that combined loss. 0 (default): distillation only, painter not run.
+    distill_weight: the distillation loss's weight in that per-sample loss (default 1). 0 with painter_weight > 0: the
+        painter's loss alone (the teacher still runs: its code is logged as distill_loss and can feed a CVAE posterior).
     """
 
     def __init__(
@@ -56,12 +58,16 @@ class ThinkerFrozenPainterDistillACT(ThinkerFrozenPainterACT):
         teacher_sees_x0: str = "condition",
         random_halt_prob=None,
         painter_weight: float = 0.0,
+        distill_weight: float = 1.0,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self.teacher_sees_x0 = teacher_sees_x0
         self.random_halt_prob = random_halt_prob
         self.painter_weight = painter_weight
+        self.distill_weight = distill_weight
+        if distill_weight == 0 and painter_weight == 0:
+            raise ValueError("distill_weight 0 needs painter_weight > 0: nothing would be trained")
         if painter_weight > 0 and self.train_cfg.minsnr_gamma is not None:
             raise NotImplementedError("distill_painter_weight with minsnr_gamma")
         ck = torch.load(teacher_checkpoint, map_location="cpu", weights_only=False)
@@ -202,6 +208,7 @@ class ThinkerFrozenPainterDistillACT(ThinkerFrozenPainterACT):
             sample = slot["sample"]
             logits, slot["z_H"], slot["z_L"], per_sample, extra = self.student_step(slot, sample)
             total += per_sample.mean().item()
+            per_sample = self.distill_weight * per_sample
             if self.painter_weight > 0:
                 p = self.painter_loss(sample, logits)
                 painter_total += p.mean().item()

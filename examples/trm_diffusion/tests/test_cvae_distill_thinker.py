@@ -103,3 +103,75 @@ def test_sampling_keeps_one_z_per_image_for_every_step_and_the_null_pass():
     assert seen[0].shape == (16, 64) and seen[0].std() > 0.5
     [d] = model.prep_mb_data([batch], DEV)  # eval_step's validation-loss path also gets a prior z
     assert d["sample"].thinker_z.shape == (16, 64)
+
+
+def _per_token():
+    """The teacher-code posterior at β=0 with the per-token z decoder (as `_cvt0_zt`), built once."""
+    if "per_token" not in _BUILT:
+        model, cfg = _distill_model(
+            [
+                "+train.distill_cvae_posterior=teacher_code",
+                "+train.distill_cvae_kl_weight=0",
+                "+train.distill_cvae_z_decoder=per_token",
+            ]
+        )
+        _BUILT["per_token"] = model, collate_data_samples([instantiate(cfg.data.train_dataset)[i] for i in range(16)])
+    return _BUILT["per_token"]
+
+
+def test_per_token_decoder_starts_plain_and_learns_token_specific_offsets():
+    model, batch = _per_token()
+    model.train()
+    model._act_carry = None
+    torch.manual_seed(0)
+    s = model.painter._prepare_training_sample(batch, DEV)
+    z = torch.randn(16, 64, device=DEV)
+    n_tokens = model.thinker.inner.config.seq_len
+    with torch.no_grad():
+        assert model.z_proj(z).shape == (16, n_tokens, model.thinker.inner.config.hidden_size)
+        enc = model._encode_condition(dataclasses.replace(s, thinker_z=z))
+        assert torch.equal(enc, ThinkerFrozenPainterDistillACT._encode_condition(model, s))
+
+    before = {k: v.clone() for k, v in model.state_dict().items() if k.startswith(("z_proj.", "posterior."))}
+    opts = model.build_optimizers(1, 100)
+    for step in range(4):  # warmup lr 0 at step 0; the decoder's output layer moves from step 1, its MLP from step 2
+        model.train_step([batch], ACC, opts, None, step)
+    after = model.state_dict()
+    moved = {k for k in before if not torch.equal(before[k], after[k])}
+    assert {"z_proj.out.weight", "z_proj.mlp.0.weight", "z_proj.mlp.2.weight"} <= moved, moved
+    with torch.no_grad():
+        off = model.z_proj(z)
+    assert (off - off.mean(1, keepdim=True)).abs().max() > 0  # tokens get different offsets
+
+    model.eval()  # sampling draws a prior z per image and runs through the decoder
+    sample = model._batch_to_sample(batch, DEV)
+    assert sample.thinker_z.shape == (16, 64)
+    with torch.no_grad():
+        assert model(dataclasses.replace(s, thinker_z=sample.thinker_z)).pred.shape == s.x_noisy.shape
+
+
+def test_distill_weight_zero_backprops_the_painter_loss_alone():
+    model, batch = _per_token()
+    model.train()
+    norms = []
+
+    def clip(params, max_norm):
+        params = list(params)
+        norms.append((len(params), float(torch.nn.utils.clip_grad_norm_(params, max_norm))))
+
+    acc = SimpleNamespace(device=DEV, backward=lambda l: l.backward(), clip_grad_norm_=clip)
+    opts = model.build_optimizers(1, 100)
+    n_thinker = len(model.get_thinker_params())
+    saved = model.painter_weight, model.distill_weight, model.painter_loss
+    # a painter loss that is 0 but still depends on the logits: with distill weight 0 nothing reaches the thinker
+    model.painter_weight, model.painter_loss = 1.0, lambda sample, logits: logits.float().pow(2).mean((1, 2)) * 0
+    try:
+        for w in (0.0, 1.0):
+            model.distill_weight, model._act_carry = w, None
+            norms.clear()
+            losses = model.train_step([batch], acc, opts, None, 0)[0]
+            thinker_norm = [n for k, n in norms if k == n_thinker][0]
+            assert losses["painter_loss"] == 0 and losses["distill_loss"] > 0  # distill_loss is still logged
+            assert (thinker_norm == 0) if w == 0 else (thinker_norm > 0), (w, thinker_norm)
+    finally:
+        model.painter_weight, model.distill_weight, model.painter_loss = saved
