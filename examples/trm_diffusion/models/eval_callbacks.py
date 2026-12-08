@@ -815,6 +815,10 @@ class SudokuEvalCallback(EvalCallbackBase):
         num_log_images: number of panel images to log to WandB.
         painter_size: pixel size of the full painter image. If None, derived
                       as cell_size * 9.
+        also_at_ramp_lam: x0 -> x_t curriculum runs (train.thinker_x0_ramp_steps / thinker_x0_lam):
+                      a second pass with the thinker reading the curriculum's input at
+                      the current step's lam (model.eval_x0_lam), its metrics prefixed
+                      "x0lam_", and lam itself as "x0lam".
     """
 
     def __init__(
@@ -824,7 +828,9 @@ class SudokuEvalCallback(EvalCallbackBase):
         num_samples: int = 1000,
         num_log_images: int = 8,
         painter_size: int | None = None,
+        also_at_ramp_lam: bool = False,
     ):
+        self.also_at_ramp_lam = also_at_ramp_lam
         self.cell_size = cell_size
         self.num_samples = num_samples
         self.num_log_images = num_log_images
@@ -844,6 +850,21 @@ class SudokuEvalCallback(EvalCallbackBase):
         return generated
 
     def __call__(self, model, dataloader, accelerator, **kwargs) -> dict:
+        result = self._run(model, dataloader, accelerator)
+        if not self.also_at_ramp_lam or not result:
+            return result
+        lam = model.x0_curriculum_lam(kwargs["step"])
+        model.eval_x0_lam = lam
+        try:
+            at_lam = self._run(model, dataloader, accelerator)
+        finally:
+            model.eval_x0_lam = None
+        at_lam.pop("samples", None)
+        result.update({f"x0lam_{k}": v for k, v in at_lam.items()})
+        result["x0lam"] = lam
+        return result
+
+    def _run(self, model, dataloader, accelerator) -> dict:
         if self.eval_clf is None or not accelerator.is_main_process:
             return {}
         if not hasattr(model, "_batch_to_sample"):

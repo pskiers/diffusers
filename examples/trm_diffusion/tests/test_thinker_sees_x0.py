@@ -199,3 +199,85 @@ def test_sudoku_x0_to_x_t_curriculum():
         m.prep_mb_data([raw], DEV)
     m.eval()  # eval and sampling read x_t
     assert m._sees_x0_now() is None and m._batch_to_sample(raw, DEV).thinker_x0 is None
+
+
+@needs_gpu
+def test_sudoku_constant_x0_lam():
+    overrides = [
+        "experiment=mnist_thinker_mmdit_cnn",
+        "painter.net.patch_size=16",
+        "mode=thinker_act",
+        "thinker.with_halt_head=true",
+        "+train.thinker_sees_x0=x_noisy",
+        "+train.thinker_x0_lam=0.75",
+    ]
+    m, cfg = _build(overrides, painter="null")
+    m.train()
+    raw = _batch(cfg, 4)
+    for step in (0, 10_000):
+        m._ramp_step = step
+        torch.manual_seed(0)
+        [d] = m.prep_mb_data([raw], DEV)
+        s = d["sample"]
+        assert torch.allclose(s.thinker_x0, s.images + 0.75 * (s.x_noisy - s.images), atol=1e-6), step
+    m.eval()  # eval and sampling read x_t
+    assert m._sees_x0_now() is None and m._batch_to_sample(raw, DEV).thinker_x0 is None
+    with pytest.raises(ValueError, match="two curricula"):
+        _build(overrides + ["+train.thinker_x0_ramp_steps=100"], painter="null")
+
+
+def test_curriculum_lam_schedules():
+    from types import SimpleNamespace
+
+    from models.painter_thinkers import ThinkerFrozenPainterBase
+
+    def lam(step, **cfg):
+        return ThinkerFrozenPainterBase.x0_curriculum_lam(SimpleNamespace(train_cfg=SimpleNamespace(**cfg)), step)
+
+    assert lam(5, thinker_x0_ramp_steps=None) is None
+    assert lam(25, thinker_x0_ramp_steps=100) == 0.25 and lam(300, thinker_x0_ramp_steps=100) == 1.0
+    assert lam(7, thinker_x0_lam=0.75) == 0.75
+    knots = dict(thinker_x0_ramp_steps=100, thinker_x0_ramp_knots=[0.0, 0.6, 0.8, 1.0])
+    for step, want in ((0, 0.0), (100 / 6, 0.3), (100 / 3, 0.6), (50, 0.7), (100, 1.0), (250, 1.0)):
+        assert abs(lam(step, **knots) - want) < 1e-12, (step, lam(step, **knots))
+
+
+@needs_gpu
+def test_eval_at_curriculum_lam():
+    m, cfg = _build(
+        [
+            "experiment=mnist_thinker_mmdit_cnn",
+            "painter.net.patch_size=16",
+            "mode=thinker_act",
+            "thinker.with_halt_head=true",
+        ],
+        painter="null",
+    )  # no thinker_sees_x0: eval_x0_lam also applies to a thinker trained on x_t (a control)
+    m.eval()
+    raw = _batch(cfg, 4)
+    torch.manual_seed(0)
+    x_t = torch.randn(4, *m.noise_shape, device=DEV)
+    t = torch.full((4,), 0.3, device=DEV)
+    plain = dataclasses.replace(m._batch_to_sample(raw, DEV), x_noisy=x_t, timesteps=t)
+    assert plain.thinker_x0 is None and m._sees_x0_now() is None
+    keys = m.condition_encoder.condition_keys
+    with torch.no_grad():
+        for lam in (0.0, 0.5, 1.0):
+            m.eval_x0_lam = lam
+            s = dataclasses.replace(m._batch_to_sample(raw, DEV), x_noisy=x_t, timesteps=t)
+            x0 = m.painter.to_model_range(raw.images.to(DEV))
+            assert torch.equal(s.thinker_x0, x0)
+            enc = m._encode_condition(s)
+            direct = m.condition_encoder(
+                getattr(s, keys[0]), x_noisy=x0 + lam * (x_t - x0), timesteps=t
+            ).enc_emb
+            assert torch.equal(enc, direct), lam
+            null = m.null_condition_sample(s)  # the CFG null branch: zeros, as in normal eval
+            null_plain = m.null_condition_sample(plain)
+            m.eval_x0_lam = None
+            ref = m._encode_condition(null_plain)
+            m.eval_x0_lam = lam
+            assert torch.equal(m._encode_condition(null), ref)
+        m.eval_x0_lam = None
+        assert torch.equal(m._encode_condition(plain), m.condition_encoder(
+            getattr(plain, keys[0]), x_noisy=x_t, timesteps=t).enc_emb)

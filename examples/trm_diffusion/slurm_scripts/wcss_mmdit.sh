@@ -111,7 +111,12 @@
 #           _mix<p> (with _tx0: only a fraction p of training samples, drawn per ACT episode, read the solved image,
 #                    the rest the puzzle; eval reads the puzzle. One stage, painter's loss only)
 #           _cur<n> (curriculum x0 -> x_t: the thinker's CNN reads x0 + lam (x_t - x0) in place of x_t, lam = step / n
-#                    capped at 1, so x0 at step 0 and x_t from step n on; eval reads x_t. Not with _tx0 / _seex0)
+#                    capped at 1, so x0 at step 0 and x_t from step n on; eval reads x_t, and again at the current
+#                    lam (val/x0lam_*). Not with _tx0 / _seex0)
+#           _cur<n>rd (as _cur<n>, lam shaped so the fraction of readable digits in the thinker's input falls linearly
+#                    over the n steps: RD_KNOTS, 0 -> .52 in the first 5%, then ~linear to 1)
+#           _lam<p> (the _cur input at the constant lam 0.<p> throughout, e.g. _lam75; eval reads x_t and x0 + lam (x_t - x0)
+#                    (val/x0lam_*). Not with _cur / _tx0 / _seex0)
 #           _joint (painter trained jointly with the thinker from scratch: no stage-1 checkpoint, the painter stage's
 #                  recipe for its parameters (optim_cfg, grad clip 1, condition dropout 0.1 for CFG), 100k steps as stage 1)
 #           _jointpt (as _joint, but the painter starts from its stage-1 checkpoint; fresh thinker)
@@ -196,6 +201,9 @@ DIST_B=runs/mnist_thinker_mmdit_p16_all_fp32_act_tn2_seex0_chain_temb/checkpoint
 DIST_X=runs/mnist_thinker_mmdit_p16_act_tx0_chain_temb/checkpoint_step-5000.pt
 DIST_XC=runs/mnist_thinker_mmdit_p16_cond_act_tx0_chain_temb/checkpoint_step-5000.pt
 WARM_COND=runs/mnist_thinker_mmdit_p16_cond_act_chain_temb/checkpoint_step-10000.pt
+# _cur<n>rd's lam at ramp fractions 0, .05, .., 1: the fraction of digits readable in the thinker's input falls linearly
+# (experiments/diagnostics/digit_readability_by_noise.py, CNN reader, results/digit_readability_by_noise/20261208_184111)
+RD_KNOTS="[0,0.518,0.592,0.638,0.673,0.703,0.729,0.753,0.775,0.796,0.816,0.835,0.854,0.872,0.890,0.909,0.927,0.945,0.963,0.981,1]"
 CLEVR_DIST_X=runs/clevr_thinker_mmdit_cnn_tn1_act_lr5e-5_wd0.6_tx0/checkpoint_step-15000.pt
 CLEVR_DIST_XC=runs/clevr_thinker_mmdit_cnn_cond_tn1_act_lr5e-5_wd0.6_tx0/checkpoint_step-15000.pt
 MNIST_EVAL="eval.eval_every=5000 eval_callbacks.0.num_samples=1024"
@@ -335,7 +343,13 @@ case $RUN in
                TV="${TV}_$tok" ;;
         tx0) STAGE2="$STAGE2 +train.thinker_sees_x0=condition"; TV="${TV}_$tok" ;;
         mix[0-9]*) STAGE2="$STAGE2 +train.thinker_x0_prob=${tok#mix}"; TV="${TV}_$tok" ;;
-        cur[0-9]*) STAGE2="$STAGE2 +train.thinker_sees_x0=x_noisy +train.thinker_x0_ramp_steps=${tok#cur}"; TV="${TV}_$tok" ;;
+        cur[0-9]*rd) n=${tok#cur}; STAGE2="$STAGE2 +train.thinker_sees_x0=x_noisy +train.thinker_x0_ramp_steps=${n%rd}"
+                     STAGE2="$STAGE2 +train.thinker_x0_ramp_knots=$RD_KNOTS +eval_callbacks.0.also_at_ramp_lam=true"
+                     TV="${TV}_$tok" ;;
+        cur[0-9]*) STAGE2="$STAGE2 +train.thinker_sees_x0=x_noisy +train.thinker_x0_ramp_steps=${tok#cur}"
+                   STAGE2="$STAGE2 +eval_callbacks.0.also_at_ramp_lam=true"; TV="${TV}_$tok" ;;
+        lam[0-9]*) STAGE2="$STAGE2 +train.thinker_sees_x0=x_noisy +train.thinker_x0_lam=0.${tok#lam}"
+                   STAGE2="$STAGE2 +eval_callbacks.0.also_at_ramp_lam=true"; TV="${TV}_$tok" ;;
         joint) JOINT="painter.freeze=false painter.checkpoint=null painter.label_drop_rate=0.1 +train.painter_grad_clip=1.0"
                JOINT="$JOINT train.num_steps=100000"; TV="${TV}_$tok" ;;
         jointpt|jointw) JOINT="painter.freeze=false painter.label_drop_rate=0.1 +train.painter_grad_clip=1.0"
@@ -383,6 +397,8 @@ case $RUN in
       [[ $TV == *_seex0* && $TV == *_tx0* ]] && { echo "$RUN: _seex0 and _tx0 are two ways to the same input" >&2; exit 1; }
       [[ $TV == *_cur[0-9]* && ( $TV == *_tx0* || $TV == *_seex0* ) ]] && {
         echo "$RUN: _cur<n> replaces x_t, not with _tx0 / _seex0" >&2; exit 1; }
+      [[ $TV == *_lam[0-9]* && ( $TV == *_cur[0-9]* || $TV == *_tx0* || $TV == *_seex0* ) ]] && {
+        echo "$RUN: _lam<p> replaces x_t, not with _cur / _tx0 / _seex0" >&2; exit 1; }
       [[ $TV == *_joint* && $TV == *_dist* ]] && {
         echo "$RUN: _joint trains the painter; _dist<teacher> assumes its frozen one" >&2; exit 1; }
       [[ $TV == *_jointw* && "$PV$TV" != _cond_act_jointw ]] && {

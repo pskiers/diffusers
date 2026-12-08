@@ -94,6 +94,8 @@ class ThinkerFrozenPainterBase(BaseModel):
         train_cfg.thinker_x0_ramp_steps (with "x_noisy", flow painter): a curriculum from x0 to x_t; the thinker
         reads x0 + lam * (x_t - x0) (x_t's own noise at lam times its level), lam = min(1, global step / ramp
         steps), drawn when a sample enters (per ACT episode); eval and sampling read x_t.
+        train_cfg.thinker_x0_ramp_knots: the ramp's shape, lam at equally spaced fractions of its steps.
+        train_cfg.thinker_x0_lam (same requirements, not with the ramp): that input at this constant lam.
 
     train_cfg.steer_grad_unweighted: the thinker's gradient through the painter undoes
         sample.loss_weight, so only the translator trains on the weighted loss
@@ -157,12 +159,24 @@ class ThinkerFrozenPainterBase(BaseModel):
         self.eval_callbacks: list[EvalCallbackBase] = (
             [instantiate(cb) for cb in eval_callbacks] if eval_callbacks else []
         )
-        if getattr(train_cfg, "thinker_x0_ramp_steps", None) is not None:
+        if (getattr(train_cfg, "thinker_x0_ramp_steps", None) is not None
+                and getattr(train_cfg, "thinker_x0_lam", None) is not None):
+            raise ValueError("thinker_x0_ramp_steps and thinker_x0_lam are two curricula: set one")
+        knots = getattr(train_cfg, "thinker_x0_ramp_knots", None)
+        if knots is not None:
+            if getattr(train_cfg, "thinker_x0_ramp_steps", None) is None:
+                raise ValueError("thinker_x0_ramp_knots needs thinker_x0_ramp_steps")
+            if len(knots) < 2 or knots[0] < 0 or knots[-1] != 1 or any(b < a for a, b in zip(knots, knots[1:])):
+                raise ValueError(f"thinker_x0_ramp_knots must be non-decreasing from >= 0 to 1, got {knots}")
+        if self.x0_curriculum_lam(0) is not None:
             if train_cfg.thinker_sees_x0 != "x_noisy" or train_cfg.thinker_x0_prob != 1.0:
-                raise ValueError("thinker_x0_ramp_steps needs thinker_sees_x0='x_noisy' and thinker_x0_prob 1")
+                raise ValueError("the x0 -> x_t curriculum needs thinker_sees_x0='x_noisy' and thinker_x0_prob 1")
             if getattr(self.painter, "objective", None) != "flow":
-                raise ValueError("thinker_x0_ramp_steps needs a flow painter (x_t linear in x0 and the noise)")
-        self._ramp_step: Optional[int] = None  # the global step, set by train_step for thinker_x0_ramp_steps
+                raise ValueError("the x0 -> x_t curriculum needs a flow painter (x_t linear in x0 and the noise)")
+        self._ramp_step: Optional[int] = None  # the global step, set by train_step for the x0 -> x_t curriculum
+        # Eval only (a condition encoder reading x_noisy): the thinker reads x0 + lam * (x_t - x0) at every sampling
+        # step, x_t the sampler's state and x0 the eval target (the x0 -> x_t curriculum's input at lam). None = off.
+        self.eval_x0_lam: Optional[float] = None
 
     # ── Delegated properties ──────────────────────────────────────────────────
 
@@ -198,10 +212,28 @@ class ThinkerFrozenPainterBase(BaseModel):
         """
         return self._encode_with(self.condition_encoder, sample, self._sees_x0_now())
 
+    def x0_curriculum_lam(self, step: int) -> Optional[float]:
+        """The x0 -> x_t curriculum's lam at a global step (train_cfg.thinker_x0_lam, else the ramp); None = off."""
+        lam = getattr(self.train_cfg, "thinker_x0_lam", None)
+        if lam is not None:
+            return lam
+        ramp_steps = getattr(self.train_cfg, "thinker_x0_ramp_steps", None)
+        if ramp_steps is None:
+            return None
+        u = min(1.0, step / ramp_steps)
+        knots = getattr(self.train_cfg, "thinker_x0_ramp_knots", None)
+        if knots is None:
+            return u
+        pos = u * (len(knots) - 1)
+        i = min(int(pos), len(knots) - 2)
+        return knots[i] + (pos - i) * (knots[i + 1] - knots[i])
+
     def _sees_x0_now(self) -> Optional[str]:
         """train_cfg.thinker_sees_x0, except None in eval when only a fraction of training samples read x0 or
-        under the x0 -> x_t curriculum."""
-        ramp = getattr(self.train_cfg, "thinker_x0_ramp_steps", None) is not None
+        under the x0 -> x_t curriculum ("x_noisy" in eval with eval_x0_lam set)."""
+        if not self.training and self.eval_x0_lam is not None:
+            return "x_noisy"
+        ramp = self.x0_curriculum_lam(0) is not None
         if (self.train_cfg.thinker_x0_prob < 1.0 or ramp) and not self.training:
             return None
         return self.train_cfg.thinker_sees_x0
@@ -223,7 +255,10 @@ class ThinkerFrozenPainterBase(BaseModel):
             if sees_x0 == "condition" and enc_keys[0] == "spatial_conditions":
                 primary = sample.thinker_x0
             elif sees_x0 == "x_noisy" and "x_noisy" in enc_keys[1:]:
-                extra["x_noisy"] = sample.thinker_x0
+                x0 = sample.thinker_x0
+                if not self.training and self.eval_x0_lam is not None:  # the CFG null view: zeros at every lam
+                    x0 = x0 + self.eval_x0_lam * (extra["x_noisy"] - x0)
+                extra["x_noisy"] = x0
             else:
                 raise ValueError(f"thinker_sees_x0={sees_x0!r} does not fit encoder inputs {enc_keys}")
         if getattr(encoder, "needs_sample", False):
@@ -254,11 +289,10 @@ class ThinkerFrozenPainterBase(BaseModel):
             reads_x0 = torch.rand(own.shape[0], device=own.device) < self.train_cfg.thinker_x0_prob
             m = reads_x0.view(-1, *[1] * (own.dim() - 1))
             sample = dataclasses.replace(sample, thinker_x0=torch.where(m, sample.thinker_x0, own))
-        ramp_steps = getattr(self.train_cfg, "thinker_x0_ramp_steps", None)
-        if mode is not None and ramp_steps is not None:
+        if mode is not None and self.x0_curriculum_lam(0) is not None:
             if self._ramp_step is None:
-                raise RuntimeError("thinker_x0_ramp_steps: this train_step does not set the global step")
-            lam = min(1.0, self._ramp_step / ramp_steps)
+                raise RuntimeError("x0 -> x_t curriculum: this train_step does not set the global step")
+            lam = self.x0_curriculum_lam(self._ramp_step)
             x0 = sample.thinker_x0
             sample = dataclasses.replace(sample, thinker_x0=x0 + lam * (sample.x_noisy - x0))
         return sample
@@ -280,15 +314,20 @@ class ThinkerFrozenPainterBase(BaseModel):
     def with_eval_thinker_x0(self, sample: DataSample) -> DataSample:
         """An eval sample (dataset-range images) with thinker_x0 set under train_cfg.thinker_sees_x0; unchanged
         when that is off (or only a fraction of training samples read x0, or the x0 -> x_t curriculum: eval reads
-        the usual input)."""
-        ramp = getattr(self.train_cfg, "thinker_x0_ramp_steps", None) is not None
-        if self.train_cfg.thinker_sees_x0 is None or self.train_cfg.thinker_x0_prob < 1.0 or ramp:
+        the usual input), except with eval_x0_lam set."""
+        ramp = self.x0_curriculum_lam(0) is not None
+        mode = self.train_cfg.thinker_sees_x0
+        if self.eval_x0_lam is not None:
+            if "x_noisy" not in self.condition_encoder.condition_keys[1:]:
+                raise ValueError("eval_x0_lam needs a condition encoder that reads x_noisy")
+            mode = "x_noisy"
+        elif self.train_cfg.thinker_sees_x0 is None or self.train_cfg.thinker_x0_prob < 1.0 or ramp:
             return sample
         if sample.images is None:
             raise ValueError(
                 "thinker_sees_x0 needs the eval samples' target images (CLEVR callbacks: with_target_image=true)"
             )
-        return self._with_thinker_x0(sample, self.painter.to_model_range(sample.images), self.train_cfg.thinker_sees_x0)
+        return self._with_thinker_x0(sample, self.painter.to_model_range(sample.images), mode)
 
     def get_initial_states(self, bsz: int):
         return self.thinker.get_initial_states(bsz)

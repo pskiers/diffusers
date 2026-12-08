@@ -124,6 +124,9 @@ def _train_cfg(cfg: DictConfig) -> TrainConfig:
         thinker_sees_x0=tr.get("thinker_sees_x0"),
         thinker_x0_prob=float(tr.get("thinker_x0_prob", 1.0)),
         thinker_x0_ramp_steps=int(tr["thinker_x0_ramp_steps"]) if tr.get("thinker_x0_ramp_steps") is not None else None,
+        thinker_x0_lam=float(tr["thinker_x0_lam"]) if tr.get("thinker_x0_lam") is not None else None,
+        thinker_x0_ramp_knots=[float(k) for k in tr["thinker_x0_ramp_knots"]]
+        if tr.get("thinker_x0_ramp_knots") is not None else None,
         painter_grad_clip=float(tr["painter_grad_clip"]) if tr.get("painter_grad_clip") is not None else None,
     )
 
