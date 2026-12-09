@@ -37,6 +37,8 @@
 #     _sc steers the painter's condition stream too (translator.steer_cond: the thinker's object tokens onto the
 #     painter's object tokens), _sco the condition stream only (translator.steer_image=false);
 #     _joint the painter trained jointly with the thinker from scratch (as the p16 _joint below), 200k steps;
+#     _cur<n>rd the x0 -> x_t curriculum (as the p16 _cur<n>rd) with CLEVR's own CLEVR_RD_KNOTS, eval also at the
+#     current lam (val/x0lam_clevr_*);
 #     _tn/_fp32/_act as for the p16 thinkers below
 # Oracle-screen follow-ups (Sudoku, steering from block 1):
 #   mnist_thinker_uncond_tshift  painter conditioning nulled + training t shifted noisy
@@ -204,6 +206,10 @@ WARM_COND=runs/mnist_thinker_mmdit_p16_cond_act_chain_temb/checkpoint_step-10000
 # _cur<n>rd's lam at ramp fractions 0, .05, .., 1: the fraction of digits readable in the thinker's input falls linearly
 # (experiments/diagnostics/digit_readability_by_noise.py, CNN reader, results/digit_readability_by_noise/20261208_184111)
 RD_KNOTS="[0,0.518,0.592,0.638,0.673,0.703,0.729,0.753,0.775,0.796,0.816,0.835,0.854,0.872,0.890,0.909,0.927,0.945,0.963,0.981,1]"
+# CLEVR's: the fraction of GT relations readable in the null-condition painter's one-step x0 from the thinker's input
+# falls linearly (experiments/diagnostics/painter_readability_by_noise.py --task clevr,
+# results/painter_readability_by_noise/20261209_134122_clevr)
+CLEVR_RD_KNOTS="[0,0.542,0.667,0.727,0.767,0.797,0.821,0.841,0.859,0.875,0.89,0.903,0.916,0.928,0.939,0.95,0.961,0.971,0.981,0.991,1]"
 CLEVR_DIST_X=runs/clevr_thinker_mmdit_cnn_tn1_act_lr5e-5_wd0.6_tx0/checkpoint_step-15000.pt
 CLEVR_DIST_XC=runs/clevr_thinker_mmdit_cnn_cond_tn1_act_lr5e-5_wd0.6_tx0/checkpoint_step-15000.pt
 MNIST_EVAL="eval.eval_every=5000 eval_callbacks.0.num_samples=1024"
@@ -221,6 +227,9 @@ MNIST_CNN12="condition_encoder.factor=12 translator.grid=12 thinker.seq_len=144 
 #                                                      (cosine over 180k at step 120k) and decays to 0
 #   mnist_thinker_mmdit_cur90000rd_distribution          RD from scratch (120k), each sample's lam ~ N(RD's lam, std^2),
 #                                                      std = min(.1, 1 - lam), clipped to [0, 1] (train.thinker_x0_lam_std)
+# and on CLEVR:
+#   clevr_thinker_mmdit_cur90000rd  clevr_thinker_cnn_cond_act_lr5e-5_wd0.6 (the x_t thinker of W&B cpic4ha4) with the
+#                                   _cur90000rd ramp on CLEVR_RD_KNOTS, 120k steps
 NAME=""
 RD_RUN=runs/mnist_thinker_mmdit_p16_cond_act_cur90000rd_chain_temb
 case $RUN in
@@ -240,6 +249,9 @@ case $RUN in
   mnist_thinker_mmdit_cur90000rd_distribution)  # RD's recipe from scratch, each sample's lam ~ N(RD's lam, min(.1, 1 - lam)^2)
     NAME=$RUN; RUN=mnist_thinker_p16_cond_act_cur90000rd
     XARGS=(+train.thinker_x0_lam_std=0.1 train.num_steps=120000 "${XARGS[@]}") ;;
+  clevr_thinker_mmdit_cur90000rd)  # the CLEVR x_t thinker recipe (cond, act, lr 5e-5, wd .6) + CLEVR_RD_KNOTS ramp
+    NAME=$RUN; RUN=clevr_thinker_cnn_cond_act_lr5e-5_wd0.6_cur90000rd
+    XARGS=(train.num_steps=120000 "${XARGS[@]}") ;;
 esac
 train() {
   local out=${NAME:-$RUN}
@@ -521,6 +533,9 @@ case $RUN in
         tx0) STAGE2="$STAGE2 +train.thinker_sees_x0=x_noisy"
              STAGE2="$STAGE2 +eval_callbacks.0.with_target_image=true +eval_callbacks.1.with_target_image=true"
              TV="${TV}_$tok" ;;
+        cur[0-9]*rd) n=${tok#cur}; STAGE2="$STAGE2 +train.thinker_sees_x0=x_noisy +train.thinker_x0_ramp_steps=${n%rd}"
+                     STAGE2="$STAGE2 +train.thinker_x0_ramp_knots=$CLEVR_RD_KNOTS +eval_callbacks.1.with_target_image=true"
+                     STAGE2="$STAGE2 +eval_callbacks.1.also_at_ramp_lam=true"; TV="${TV}_$tok" ;;
         distX|distXc) [[ $tok == distX ]] && T=$CLEVR_DIST_X || T=$CLEVR_DIST_XC
                       STAGE2="$STAGE2 mode=thinker_act_distill +train.distill_teacher_checkpoint=$T"
                       STAGE2="$STAGE2 +train.distill_teacher_sees_x0=x_noisy"; TV="${TV}_$tok" ;;
@@ -542,6 +557,8 @@ case $RUN in
     [[ $TV =~ _distXc(_|$) && -n $BLIND ]] && { echo "$RUN: _distXc's teacher kept the painter's condition: add _cond" >&2; exit 1; }
     [[ $TV =~ _distX(_|$) && -z $BLIND ]] && { echo "$RUN: _distX's teacher had the painter blinded: drop _cond" >&2; exit 1; }
     [[ $TV == *_joint* && $TV == *_dist* ]] && { echo "$RUN: _joint trains the painter; _dist assumes its frozen one" >&2; exit 1; }
+    [[ $TV =~ _cur[0-9]+rd && ( $TV == *_tx0* || $TV == *_dist* || $TV == *_joint* ) ]] && {
+      echo "$RUN: _cur<n>rd replaces x_t (not with _tx0) on the frozen painter (not with _dist / _joint)" >&2; exit 1; }
     clevr_train experiment=clevr_thinker_mmdit_cnn painter.checkpoint=$CLEVR_PAINTER $BLIND $STAGE2 $CLEVR_EVAL ;;
   *)
     echo "unknown run '$RUN' (see the header of $0)" >&2; exit 1 ;;

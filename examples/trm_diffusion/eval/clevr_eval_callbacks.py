@@ -224,6 +224,9 @@ class ClevrMetricsCallback(EvalCallbackBase):
             variants) — otherwise generation crashes on spatial_conditions=None.
         with_target_image: give each scene's real image as `images` (thinkers with
             train.thinker_sees_x0 read it at eval).
+        also_at_ramp_lam: x0 -> x_t curriculum runs (needs with_target_image): a second pass on the
+            same scenes with the thinker reading the curriculum's input at the current step's lam
+            (model.eval_x0_lam), its metrics prefixed "x0lam_", and lam itself as "x0lam".
     """
 
     def __init__(
@@ -240,7 +243,9 @@ class ClevrMetricsCallback(EvalCallbackBase):
         centroid_mask_presence_only: bool = False,
         image_size: int = 256,
         with_target_image: bool = False,
+        also_at_ramp_lam: bool = False,
     ):
+        self.also_at_ramp_lam = also_at_ramp_lam
         self._root_dir = root_dir
         self._mode = mode
         self._n_samples = n_samples
@@ -303,15 +308,7 @@ class ClevrMetricsCallback(EvalCallbackBase):
         if self._scenes is None:
             self._load(device)
 
-        from eval.evaluate_clevr import _score_image
-
-        H, l_vec, f_vec, sz_thresh = self._calibration
-        dino_proc, dino_mod, sig_proc, sig_mod, text_embeds = self._eval_models
-
         selected = random.sample(self._scenes, min(self._n_samples, len(self._scenes)))
-        m = {k: 0 for k in ("t_req", "t_pred", "v_matches", "hallucinations",
-                              "c_col", "c_sh", "c_mat", "c_sz", "perf", "t_rel", "c_rel")}
-
         cond_samples = [
             _scene_to_data_sample(
                 s,
@@ -328,6 +325,27 @@ class ClevrMetricsCallback(EvalCallbackBase):
             )
             for s in selected
         ]
+        result = self._score(model, cond_samples, selected, device)
+        if not self.also_at_ramp_lam:
+            return result
+        lam = model.x0_curriculum_lam(step)
+        model.eval_x0_lam = lam
+        try:
+            at_lam = self._score(model, cond_samples, selected, device)
+        finally:
+            model.eval_x0_lam = None
+        result.update({f"x0lam_{k}": v for k, v in at_lam.items()})
+        result["x0lam"] = lam
+        return result
+
+    def _score(self, model, cond_samples: list, selected: list, device: torch.device) -> dict:
+        """Generate one image per scene and score it against the scene (DINO + SigLIP)."""
+        from eval.evaluate_clevr import _score_image
+
+        H, l_vec, f_vec, sz_thresh = self._calibration
+        dino_proc, dino_mod, sig_proc, sig_mod, text_embeds = self._eval_models
+        m = {k: 0 for k in ("t_req", "t_pred", "v_matches", "hallucinations",
+                              "c_col", "c_sh", "c_mat", "c_sz", "perf", "t_rel", "c_rel")}
         imgs = _generate_images(model, cond_samples, device)
 
         for img_tensor, scene in tqdm(zip(imgs, selected), "CLEVR metrics eval", total=len(selected)):
