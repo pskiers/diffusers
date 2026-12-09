@@ -209,6 +209,8 @@ RD_KNOTS="[0,0.518,0.592,0.638,0.673,0.703,0.729,0.753,0.775,0.796,0.816,0.835,0
 # CLEVR's: the fraction of GT relations readable in the null-condition painter's one-step x0 from the thinker's input
 # falls linearly (experiments/diagnostics/painter_readability_by_noise.py --task clevr,
 # results/painter_readability_by_noise/20261209_134122_clevr)
+# Sudoku's from the same painter proxy (--task sudoku, results/painter_readability_by_noise/20261209_134122_sudoku)
+SUDOKU_PP_KNOTS="[0,0.78,0.805,0.824,0.839,0.853,0.865,0.877,0.887,0.898,0.908,0.917,0.927,0.936,0.945,0.955,0.964,0.973,0.982,0.991,1]"
 CLEVR_RD_KNOTS="[0,0.542,0.667,0.727,0.767,0.797,0.821,0.841,0.859,0.875,0.89,0.903,0.916,0.928,0.939,0.95,0.961,0.971,0.981,0.991,1]"
 CLEVR_DIST_X=runs/clevr_thinker_mmdit_cnn_tn1_act_lr5e-5_wd0.6_tx0/checkpoint_step-15000.pt
 CLEVR_DIST_XC=runs/clevr_thinker_mmdit_cnn_cond_tn1_act_lr5e-5_wd0.6_tx0/checkpoint_step-15000.pt
@@ -227,6 +229,7 @@ MNIST_CNN12="condition_encoder.factor=12 translator.grid=12 thinker.seq_len=144 
 #                                                      (cosine over 180k at step 120k) and decays to 0
 #   mnist_thinker_mmdit_cur90000rd_distribution          RD from scratch (120k), each sample's lam ~ N(RD's lam, std^2),
 #                                                      std = min(.1, 1 - lam), clipped to [0, 1] (train.thinker_x0_lam_std)
+#   mnist_thinker_mmdit_cur90000rd_painter_proxy         RD from scratch (120k) with SUDOKU_PP_KNOTS in place of RD_KNOTS
 # and on CLEVR:
 #   clevr_thinker_mmdit_cur90000rd  clevr_thinker_cnn_cond_act_lr5e-5_wd0.6 (the x_t thinker of W&B cpic4ha4) with the
 #                                   _cur90000rd ramp on CLEVR_RD_KNOTS, 120k steps
@@ -249,6 +252,9 @@ case $RUN in
   mnist_thinker_mmdit_cur90000rd_distribution)  # RD's recipe from scratch, each sample's lam ~ N(RD's lam, min(.1, 1 - lam)^2)
     NAME=$RUN; RUN=mnist_thinker_p16_cond_act_cur90000rd
     XARGS=(+train.thinker_x0_lam_std=0.1 train.num_steps=120000 "${XARGS[@]}") ;;
+  mnist_thinker_mmdit_cur90000rd_painter_proxy)  # RD's recipe, the ramp shaped by the painter proxy (SUDOKU_PP_KNOTS)
+    NAME=$RUN; RUN=mnist_thinker_p16_cond_act_cur90000rd
+    XARGS=(++train.thinker_x0_ramp_knots=$SUDOKU_PP_KNOTS train.num_steps=120000 "${XARGS[@]}") ;;
   clevr_thinker_mmdit_cur90000rd)  # the CLEVR x_t thinker recipe (cond, act, lr 5e-5, wd .6) + CLEVR_RD_KNOTS ramp
     NAME=$RUN; RUN=clevr_thinker_cnn_cond_act_lr5e-5_wd0.6_cur90000rd
     XARGS=(train.num_steps=120000 "${XARGS[@]}") ;;
