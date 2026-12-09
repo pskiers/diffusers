@@ -1,6 +1,7 @@
 # ABOUTME: Tests the CVAE distillation student (train.distill_cvae_posterior) on the p16 Sudoku distillation setup:
 # ABOUTME: zero-init equivalence, gradient routing, per-episode eps, and z fixed per image across sampling steps.
 import dataclasses
+import math
 import os
 import sys
 from types import SimpleNamespace
@@ -175,3 +176,68 @@ def test_distill_weight_zero_backprops_the_painter_loss_alone():
             assert (thinker_norm == 0) if w == 0 else (thinker_norm > 0), (w, thinker_norm)
     finally:
         model.painter_weight, model.distill_weight, model.painter_loss = saved
+
+
+def _budget_learned_prior():
+    """Teacher-code posterior, per-token z, KL budget 32 nats from beta 1e-3, learned prior (as `_cvt0.001_zt_kt32_lp`)."""
+    if "budget_lp" not in _BUILT:
+        model, cfg = _distill_model(
+            [
+                "+train.distill_cvae_posterior=teacher_code",
+                "+train.distill_cvae_kl_weight=0.001",
+                "+train.distill_cvae_z_decoder=per_token",
+                "+train.distill_cvae_kl_target=32",
+                "+train.distill_cvae_prior=learned",
+            ]
+        )
+        _BUILT["budget_lp"] = model, collate_data_samples([instantiate(cfg.data.train_dataset)[i] for i in range(16)])
+    return _BUILT["budget_lp"]
+
+
+def test_kl_budget_moves_beta_toward_the_target():
+    model, batch = _budget_learned_prior()
+    model.train()
+    model._act_carry = None
+    assert abs(model.log_beta.exp().item() - 1e-3) < 1e-9
+    model.update_beta(64.0)  # KL twice the budget: log beta += 0.01 * (64 - 32) / 32
+    assert abs(model.log_beta.item() - (math.log(1e-3) + 0.01)) < 1e-6
+    model.update_beta(0.0)  # KL 0: log beta -= 0.01
+    assert abs(model.log_beta.item() - math.log(1e-3)) < 1e-6
+    opts = model.build_optimizers(1, 100)
+    before = model.log_beta.item()
+    losses = model.train_step([batch], ACC, opts, None, 0)[0]
+    assert abs(losses["cvae_beta"] - math.exp(before)) < 1e-9  # the beta the step used
+    expected = before + 0.01 * (losses["cvae_kl_nats"] - 32) / 32
+    assert abs(model.log_beta.item() - expected) < 1e-6
+    assert "log_beta" in model.state_dict()  # resumes with the adapted beta
+
+
+def test_learned_prior_starts_as_n01_trains_and_drives_sampling():
+    model, batch = _budget_learned_prior()
+    model.train()
+    model._act_carry = None
+    torch.manual_seed(0)
+    s = model.painter._prepare_training_sample(batch, DEV)
+    eps = torch.randn(16, 64, device=DEV)
+    base = ThinkerFrozenPainterDistillACT._encode_condition
+    with torch.no_grad():  # zero-init prior head: p = N(0, I), so z = eps
+        mu_p, logvar_p = model.prior_head(base(model, s), s.timesteps)
+        assert mu_p.abs().max() == 0 and logvar_p.abs().max() == 0
+        enc = model._encode_condition(dataclasses.replace(s, thinker_z=eps))
+        assert torch.allclose(enc, model._add_z(base(model, s), eps))
+
+    before = {k: v.clone() for k, v in model.state_dict().items() if k.startswith("prior_head.")}
+    opts = model.build_optimizers(1, 100)
+    for step in range(6):  # q leaves N(0, I) from step 2; KL(q || p) then reaches the prior head
+        model.train_step([batch], ACC, opts, None, step)
+    after = model.state_dict()
+    assert any(not torch.equal(before[k], after[k]) for k in before), "the prior head got no gradient"
+
+    with torch.no_grad():  # a non-trivial prior: sampling's z must be mu_p + sigma_p * eps from this step's encoding
+        model.prior_head.mlp[-1].bias.copy_(torch.linspace(-1, 1, 128, device=DEV))
+        model.z_proj.out.weight.normal_()  # after 6 warmup steps the decoder's offsets are still ~0 for any z
+        b = base(model, s)
+        mu_p, logvar_p = model.prior_head(b, s.timesteps)
+        want = model._add_z(b, mu_p + (0.5 * logvar_p).exp() * eps)
+        assert torch.allclose(model._encode_condition(dataclasses.replace(s, thinker_z=eps)), want)
+        assert not torch.allclose(want, model._add_z(b, eps), atol=1e-4)

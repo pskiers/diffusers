@@ -2,8 +2,10 @@
 # ABOUTME: teacher's code and picks z; at sampling z ~ N(0, I), drawn once per image and kept for every step.
 import copy
 import dataclasses
+import math
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from datasets.data_sample import DataSample
 
@@ -74,6 +76,13 @@ class ThinkerFrozenPainterCVAEDistillACT(ThinkerFrozenPainterDistillACT):
         the sample's timestep.
     z_decoder: "global" (z_proj = one Linear: the same offset on every token) or "per_token" (PerTokenZDecoder with
         token_dim z_token_dim: each token gets its own offset from the same z).
+    kl_target: a KL budget in nats per sample. kl_weight is then only beta's starting value: after every train_step
+        log beta += kl_lr * (KL - kl_target) / kl_target (the step's mean KL, averaged over processes), so the
+        posterior carries about kl_target nats. None: beta = kl_weight throughout.
+    prior: "standard" (N(0, I)) or "learned" (p(z | student encoding, t): a PosteriorHead reading the student's own
+        condition encoding before z is added, zero-init so it starts as N(0, I)). The loss's KL is KL(q || p). In
+        eval sample.thinker_z is the prior's noise eps ~ N(0, I), drawn once per image: z = mu_p + sigma_p * eps,
+        recomputed at every denoising step from that step's encoding (for the standard prior z = eps).
     """
 
     def __init__(
@@ -84,6 +93,9 @@ class ThinkerFrozenPainterCVAEDistillACT(ThinkerFrozenPainterDistillACT):
         z_dim: int = 64,
         z_decoder: str = "global",
         z_token_dim: int = 32,
+        kl_target: float | None = None,
+        kl_lr: float = 0.01,
+        prior: str = "standard",
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -108,37 +120,56 @@ class ThinkerFrozenPainterCVAEDistillACT(ThinkerFrozenPainterDistillACT):
         else:
             in_dim = self.thinker.vocab_size
         self.posterior = PosteriorHead(cfg.seq_len, in_dim, z_dim)
+        if prior not in ("standard", "learned"):
+            raise ValueError(f"prior must be 'standard' or 'learned', got {prior!r}")
+        self.prior = prior
+        if prior == "learned":
+            self.prior_head = PosteriorHead(cfg.seq_len, cfg.hidden_size, z_dim)
+        self.kl_target, self.kl_lr = kl_target, kl_lr
+        if kl_target is not None:
+            if kl_weight <= 0:
+                raise ValueError("kl_target needs kl_weight > 0: it is beta's starting value")
+            self.register_buffer("log_beta", torch.tensor(math.log(kl_weight)))
         self._kl_sum, self._kl_n = 0.0, 0
 
     def get_encoder_params(self) -> list:
-        """The student's condition encoder, z_proj and the posterior (with its encoder for posterior_input=x0)."""
+        """The student's condition encoder, z_proj, the posterior (with its encoder for posterior_input=x0) and the
+        learned prior's head."""
         extra = [self.z_proj, self.posterior] + ([self.posterior_encoder] if self.posterior_input == "x0" else [])
+        extra += [self.prior_head] if self.prior == "learned" else []
         return super().get_encoder_params() + [p for m in extra for p in m.parameters()]
 
     def _encode_condition(self, sample: DataSample) -> torch.Tensor:
+        """The student's encoding plus the offset of z = mu_p + sigma_p * sample.thinker_z (the prior's noise)."""
         enc = super()._encode_condition(sample)
         if sample.thinker_z is None:
-            raise ValueError(
-                "the CVAE student needs sample.thinker_z (student_step in training, with_eval_thinker_x0)"
-            )
+            raise ValueError("the CVAE student needs sample.thinker_z (with_eval_thinker_x0, _prepare_sample)")
         assert sample.thinker_z.shape == (enc.shape[0], self.z_dim), sample.thinker_z.shape
-        offset = self.z_proj(sample.thinker_z.float())
+        z = sample.thinker_z.float()
+        if self.prior == "learned":
+            mu_p, logvar_p = self.prior_head(enc, sample.timesteps)
+            z = mu_p + (0.5 * logvar_p).exp() * z
+        return self._add_z(enc, z)
+
+    def _add_z(self, enc: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        """enc (B, N, hidden) plus the z decoder's offset for z (B, z_dim)."""
+        offset = self.z_proj(z)
         if self.z_decoder == "global":
             offset = offset.unsqueeze(1)
         assert offset.shape[1:] in ((1, enc.shape[2]), enc.shape[1:]), (offset.shape, enc.shape)
         return enc + offset.to(enc.dtype)
 
     def _with_prior_z(self, sample: DataSample) -> DataSample:
-        """sample with thinker_z ~ N(0, I) per image."""
+        """sample with thinker_z = the prior's noise eps ~ N(0, I) per image."""
         z = torch.randn(_batch_size_of(sample), self.z_dim, device=next(self.z_proj.parameters()).device)
         return dataclasses.replace(sample, thinker_z=z)
 
     def with_eval_thinker_x0(self, sample: DataSample) -> DataSample:
-        """The parent's eval sample (sampling) plus z ~ N(0, I) per image."""
+        """The parent's eval sample (sampling) plus the prior's noise per image."""
         return self._with_prior_z(super().with_eval_thinker_x0(sample))
 
     def _prepare_sample(self, mb: DataSample, device: torch.device) -> DataSample:
-        """The parent's prepared sample (eval_step's validation loss) plus z ~ N(0, I) per image."""
+        """The parent's prepared sample (eval_step's validation loss) plus the prior's noise per image."""
         return self._with_prior_z(super()._prepare_sample(mb, device))
 
     def posterior_params(self, slot: dict, sample: DataSample) -> tuple[torch.Tensor, torch.Tensor]:
@@ -150,22 +181,43 @@ class ThinkerFrozenPainterCVAEDistillACT(ThinkerFrozenPainterDistillACT):
         return self.posterior(tokens, sample.timesteps)
 
     def student_step(self, slot: dict, sample: DataSample):
-        """The parent's step with z from the posterior; extra loss = kl_weight * KL(q || N(0, I))."""
+        """The parent's step with z from the posterior; extra loss = beta * KL(q || prior)."""
         bsz = slot["z_H"].shape[0]
         fresh_eps = torch.randn(bsz, self.z_dim, device=slot["z_H"].device)
         new_episode = (slot["steps"] == 0).view(-1, 1)
         slot["z_eps"] = fresh_eps if "z_eps" not in slot else torch.where(new_episode, fresh_eps, slot["z_eps"])
         mu, logvar = self.posterior_params(slot, sample)
         z = mu + (0.5 * logvar).exp() * slot["z_eps"]
-        kl = 0.5 * (mu.pow(2) + logvar.exp() - 1 - logvar).sum(1)
-        logits, z_H, z_L, distill, extra = super().student_step(slot, dataclasses.replace(sample, thinker_z=z))
-        assert extra is None
+        if self.prior == "learned":
+            enc = super()._encode_condition(sample)
+            mu_p, logvar_p = self.prior_head(enc, sample.timesteps)
+            kl = 0.5 * (logvar_p - logvar + (logvar.exp() + (mu - mu_p).pow(2)) / logvar_p.exp() - 1).sum(1)
+            logits, z_H, z_L = self.thinker.reasoning_step(
+                self._add_z(enc, z), slot["z_H"], slot["z_L"], sample.puzzle_id, timesteps=sample.timesteps
+            )
+            distill = self.distill_loss(logits, slot["target"])
+        else:
+            kl = 0.5 * (mu.pow(2) + logvar.exp() - 1 - logvar).sum(1)
+            logits, z_H, z_L, distill, extra = super().student_step(slot, dataclasses.replace(sample, thinker_z=z))
+            assert extra is None
         self._kl_sum += kl.mean().item()
         self._kl_n += 1
-        return logits, z_H, z_L, distill, self.kl_weight * kl
+        beta = self.log_beta.exp() if self.kl_target is not None else self.kl_weight
+        return logits, z_H, z_L, distill, beta * kl
+
+    def update_beta(self, kl_nats: float) -> None:
+        """One dual-ascent step of log beta toward the KL budget, from this step's mean KL over all processes."""
+        kl = torch.tensor(kl_nats, device=self.log_beta.device)
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            dist.all_reduce(kl)
+            kl /= dist.get_world_size()
+        self.log_beta += self.kl_lr * (kl - self.kl_target) / self.kl_target
 
     def train_step(self, *args, **kwargs):
         losses, lr, global_step = super().train_step(*args, **kwargs)
         losses["cvae_kl_nats"] = self._kl_sum / self._kl_n
         self._kl_sum, self._kl_n = 0.0, 0
+        if self.kl_target is not None:
+            losses["cvae_beta"] = self.log_beta.exp().item()
+            self.update_beta(losses["cvae_kl_nats"])
         return losses, lr, global_step

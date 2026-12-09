@@ -88,7 +88,8 @@ class DataSample:
     thinker_z: Optional[Tensor] = None
     """A latent vector added to a CVAE distillation student's condition encoding, shape (z_dim,):
     drawn from the training-only posterior in training, from N(0, I) once per image in eval (kept
-    for every denoising step). Set at runtime, never stored in a dataset, never read by the painter."""
+    for every denoising step; with a learned prior it is the prior's noise eps, z = mu_p + sigma_p * eps).
+    Set at runtime, never stored in a dataset, never read by the painter."""
 
     timesteps: Optional[Tensor] = None
     """Diffusion timestep t sampled for this example.  Shape: (), dtype long

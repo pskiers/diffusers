@@ -248,6 +248,13 @@ def build_model(cfg: DictConfig, scheduler) -> BaseModel:
                 "z_dim": int(cfg.train.get("distill_cvae_z_dim", 64)),
                 "z_decoder": str(cfg.train.get("distill_cvae_z_decoder", "global")),
                 "z_token_dim": int(cfg.train.get("distill_cvae_z_token_dim", 32)),
+                "kl_target": (
+                    float(cfg.train.distill_cvae_kl_target)
+                    if cfg.train.get("distill_cvae_kl_target") is not None
+                    else None
+                ),
+                "kl_lr": float(cfg.train.get("distill_cvae_kl_lr", 0.01)),
+                "prior": str(cfg.train.get("distill_cvae_prior", "standard")),
             }
         return cls(
             thinker=cfg.thinker,

@@ -32,6 +32,9 @@
 #     _cvx<b> / _cvt<b> (with _distX/_distXc) a CVAE student: latent z (64-d) from a training-only posterior reading x0 /
 #     the teacher's code, KL weight b (train.distill_cvae_*); z ~ N(0, I) per image at sampling; _zt (with _cvx/_cvt)
 #     decodes z into one offset per token (train.distill_cvae_z_decoder=per_token) instead of one shared offset;
+#     _kt<nats> (with _cvx<b>/_cvt<b>, b > 0) a KL budget: beta starts at b and adapts so the KL sits at <nats> per
+#     sample (train.distill_cvae_kl_target); _lp (with _cvx/_cvt) a learned prior p(z | student encoding, t) in place
+#     of N(0, I) (train.distill_cvae_prior=learned);
 #     _dw<w> (with _distX/_distXc) weights the distillation loss by w (train.distill_weight): _dw0 _dpw1 = the
 #     painter's loss alone, the teacher still feeding _cvt's posterior;
 #     _sc steers the painter's condition stream too (translator.steer_cond: the thinker's object tokens onto the
@@ -258,6 +261,16 @@ case $RUN in
   clevr_thinker_mmdit_cur90000rd)  # the CLEVR x_t thinker recipe (cond, act, lr 5e-5, wd .6) + CLEVR_RD_KNOTS ramp
     NAME=$RUN; RUN=clevr_thinker_cnn_cond_act_lr5e-5_wd0.6_cur90000rd
     XARGS=(train.num_steps=120000 "${XARGS[@]}") ;;
+  clevr_cvae_*)  # clevr_cvae_<teachercode|x0>_<distill|painterloss>_<n01|learned>prior_kl<nats>: the per-token-z
+    # CVAE student (_distXc ... _zt) with a KL budget of <nats> per sample; beta starts at 1e-3 (distill) / 1e-5
+    # (painter loss, ~500x smaller per nat: results/cvae_per_token_z/20261209_114736)
+    NAME=$RUN; IFS=_ read -r _ _ post obj prior kl extra <<< "$RUN"
+    bad() { echo "$NAME: expected clevr_cvae_<teachercode|x0>_<distill|painterloss>_<n01|learned>prior_kl<nats>" >&2; exit 1; }
+    case $post in teachercode) cv=cvt ;; x0) cv=cvx ;; *) bad ;; esac
+    case $obj in distill) cv="${cv}0.001"; dw="" ;; painterloss) cv="${cv}0.00001"; dw="_dpw1_dw0" ;; *) bad ;; esac
+    case $prior in n01prior) lp="" ;; learnedprior) lp="_lp" ;; *) bad ;; esac
+    [[ $kl == kl[0-9]* && -z $extra ]] || bad
+    RUN=clevr_thinker_cnn_cond_act_lr5e-5_wd0.6_distXc_${cv}_zt${dw}_kt${kl#kl}${lp} ;;
 esac
 train() {
   local out=${NAME:-$RUN}
@@ -551,6 +564,8 @@ case $RUN in
                    TV="${TV}_$tok" ;;
         zt) STAGE2="$STAGE2 +train.distill_cvae_z_decoder=per_token"; TV="${TV}_$tok" ;;
         dw[0-9]*) STAGE2="$STAGE2 +train.distill_weight=${tok#dw}"; TV="${TV}_$tok" ;;
+        kt[0-9]*) STAGE2="$STAGE2 +train.distill_cvae_kl_target=${tok#kt}"; TV="${TV}_$tok" ;;
+        lp) STAGE2="$STAGE2 +train.distill_cvae_prior=learned"; TV="${TV}_$tok" ;;
         *) echo "unknown variant '$tok' in $RUN" >&2; exit 1 ;;
       esac
     done
@@ -559,6 +574,9 @@ case $RUN in
     [[ $TV == *_dist* && $TV != *_act_*dist* ]] && { echo "$RUN: _distX/_distXc need _act before them" >&2; exit 1; }
     [[ $TV == *_dpw[0-9]* && $TV != *_dist* ]] && { echo "$RUN: _dpw<w> needs _distX/_distXc" >&2; exit 1; }
     [[ $TV == *_zt* && ! $TV =~ _cv[xt][0-9] ]] && { echo "$RUN: _zt needs _cvx<b> / _cvt<b>" >&2; exit 1; }
+    [[ $TV =~ _kt[0-9] && ! $TV =~ _cv[xt][0-9] ]] && { echo "$RUN: _kt<nats> needs _cvx<b> / _cvt<b>" >&2; exit 1; }
+    [[ $TV =~ _kt[0-9] && $TV =~ _cv[xt]0(_|$) ]] && { echo "$RUN: _kt<nats> needs b > 0 (beta's start)" >&2; exit 1; }
+    [[ $TV =~ _lp(_|$) && ! $TV =~ _cv[xt][0-9] ]] && { echo "$RUN: _lp needs _cvx<b> / _cvt<b>" >&2; exit 1; }
     [[ $TV =~ _dw0(_|$) && $TV != *_dpw[0-9]* ]] && { echo "$RUN: _dw0 needs _dpw<w> (else nothing is trained)" >&2; exit 1; }
     [[ $TV =~ _distXc(_|$) && -n $BLIND ]] && { echo "$RUN: _distXc's teacher kept the painter's condition: add _cond" >&2; exit 1; }
     [[ $TV =~ _distX(_|$) && -z $BLIND ]] && { echo "$RUN: _distX's teacher had the painter blinded: drop _cond" >&2; exit 1; }
