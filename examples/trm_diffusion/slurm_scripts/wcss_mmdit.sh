@@ -210,9 +210,41 @@ MNIST_EVAL="eval.eval_every=5000 eval_callbacks.0.num_samples=1024"
 CLEVR_EVAL="eval.eval_every=5000 eval_callbacks.1.n_samples=1024"
 MNIST_S1="painter.steer_from_block=1 translator.num_blocks=7"
 MNIST_CNN12="condition_encoder.factor=12 translator.grid=12 thinker.seq_len=144 train.batch_size=192 train.gradient_accumulation_steps=4"
+# Named follow-ups of the readability ramp mnist_thinker_mmdit_p16_cond_act_cur90000rd_chain_temb (RD): each resumes
+# one of RD's checkpoints (optimizer, EMA and step count kept; the learning rate follows the cosine of train.num_steps,
+# RD's own 120k unless stated) and changes only the thinker's input from that step on:
+#   mnist_thinker_curriculum_jump_from_lambda<l>       RD's checkpoint at lam <l> (0_75 @30k, 0_79 @40k, 0_88 @60k),
+#                                                      then x_t (lam 1)
+#   mnist_thinker_curriculum_continue_lambda_const<l>  the same checkpoint, then lam held at its value there
+#   mnist_thinker_mmdit_p16_cond_act_cur90000rd_chain_temb_60000  RD's 120k checkpoint, 60k more steps at lam 1:
+#                                                      num_steps 180000, so the learning rate restarts at ~25% of peak
+#                                                      (cosine over 180k at step 120k) and decays to 0
+#   mnist_thinker_mmdit_cur90000rd_distribution          RD from scratch (120k), each sample's lam ~ N(RD's lam, std^2),
+#                                                      std = min(.1, 1 - lam), clipped to [0, 1] (train.thinker_x0_lam_std)
+NAME=""
+RD_RUN=runs/mnist_thinker_mmdit_p16_cond_act_cur90000rd_chain_temb
+case $RUN in
+  mnist_thinker_curriculum_jump_from_lambda*|mnist_thinker_curriculum_continue_lambda_const*)
+    NAME=$RUN
+    case ${RUN##*lambda} in  # RD's step and its exact lam there (RD_KNOTS)
+      0_75|_const0_75) k=30000; lam=7453 ;;
+      0_79|_const0_79) k=40000; lam=7937 ;;
+      0_88|_const0_88) k=60000; lam=878 ;;
+      *) echo "$RUN: no RD checkpoint for lambda ${RUN##*lambda} (0_75, 0_79, 0_88)" >&2; exit 1 ;;
+    esac
+    if [[ $RUN == *jump* ]]; then RUN=mnist_thinker_p16_cond_act; else RUN=mnist_thinker_p16_cond_act_lam$lam; fi
+    XARGS=(run.resume_from_checkpoint=$RD_RUN/checkpoint_step-$k.pt train.num_steps=120000 "${XARGS[@]}") ;;
+  mnist_thinker_mmdit_p16_cond_act_cur90000rd_chain_temb_60000)
+    NAME=$RUN; RUN=mnist_thinker_p16_cond_act_cur90000rd
+    XARGS=(run.resume_from_checkpoint=$RD_RUN/checkpoint_step-120000.pt train.num_steps=180000 "${XARGS[@]}") ;;
+  mnist_thinker_mmdit_cur90000rd_distribution)  # RD's recipe from scratch, each sample's lam ~ N(RD's lam, min(.1, 1 - lam)^2)
+    NAME=$RUN; RUN=mnist_thinker_p16_cond_act_cur90000rd
+    XARGS=(+train.thinker_x0_lam_std=0.1 train.num_steps=120000 "${XARGS[@]}") ;;
+esac
 train() {
-  if [[ -n $DRY_RUN ]]; then echo python train_trm.py data.num_workers=8 run.output_dir=runs/$RUN "$@" "${XARGS[@]}"; exit 0; fi
-  python train_trm.py data.num_workers=8 run.output_dir=runs/$RUN "$@" "${XARGS[@]}"
+  local out=${NAME:-$RUN}
+  if [[ -n $DRY_RUN ]]; then echo python train_trm.py data.num_workers=8 run.output_dir=runs/$out "$@" "${XARGS[@]}"; exit 0; fi
+  python train_trm.py data.num_workers=8 run.output_dir=runs/$out "$@" "${XARGS[@]}"
 }
 # CLEVR runs read the dataset from the job's $TMPDIR, not lustre: images/train, images/val and scenes (~16 GB; not
 # the zip or the questions)

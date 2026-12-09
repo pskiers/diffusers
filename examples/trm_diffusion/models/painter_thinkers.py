@@ -96,6 +96,7 @@ class ThinkerFrozenPainterBase(BaseModel):
         steps), drawn when a sample enters (per ACT episode); eval and sampling read x_t.
         train_cfg.thinker_x0_ramp_knots: the ramp's shape, lam at equally spaced fractions of its steps.
         train_cfg.thinker_x0_lam (same requirements, not with the ramp): that input at this constant lam.
+        train_cfg.thinker_x0_lam_std (with either): each sample's lam ~ N(lam, min(std, 1 - lam)^2), clipped to [0, 1].
 
     train_cfg.steer_grad_unweighted: the thinker's gradient through the painter undoes
         sample.loss_weight, so only the translator trains on the weighted loss
@@ -162,6 +163,9 @@ class ThinkerFrozenPainterBase(BaseModel):
         if (getattr(train_cfg, "thinker_x0_ramp_steps", None) is not None
                 and getattr(train_cfg, "thinker_x0_lam", None) is not None):
             raise ValueError("thinker_x0_ramp_steps and thinker_x0_lam are two curricula: set one")
+        lam_std = getattr(train_cfg, "thinker_x0_lam_std", None)
+        if lam_std is not None and (lam_std <= 0 or self.x0_curriculum_lam(0) is None):
+            raise ValueError(f"thinker_x0_lam_std must be > 0 and needs a curriculum, got {lam_std}")
         knots = getattr(train_cfg, "thinker_x0_ramp_knots", None)
         if knots is not None:
             if getattr(train_cfg, "thinker_x0_ramp_steps", None) is None:
@@ -294,6 +298,11 @@ class ThinkerFrozenPainterBase(BaseModel):
                 raise RuntimeError("x0 -> x_t curriculum: this train_step does not set the global step")
             lam = self.x0_curriculum_lam(self._ramp_step)
             x0 = sample.thinker_x0
+            lam_std = getattr(self.train_cfg, "thinker_x0_lam_std", None)
+            if lam_std is not None:
+                std = min(lam_std, 1.0 - lam)
+                lam = (lam + std * torch.randn(x0.shape[0], device=x0.device)).clamp(0.0, 1.0)
+                lam = lam.view(-1, *[1] * (x0.dim() - 1))
             sample = dataclasses.replace(sample, thinker_x0=x0 + lam * (sample.x_noisy - x0))
         return sample
 

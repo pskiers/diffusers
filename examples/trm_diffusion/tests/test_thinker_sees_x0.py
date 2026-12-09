@@ -226,6 +226,37 @@ def test_sudoku_constant_x0_lam():
         _build(overrides + ["+train.thinker_x0_ramp_steps=100"], painter="null")
 
 
+@needs_gpu
+def test_sudoku_curriculum_lam_distribution():
+    overrides = [
+        "experiment=mnist_thinker_mmdit_cnn",
+        "painter.net.patch_size=16",
+        "mode=thinker_act",
+        "thinker.with_halt_head=true",
+        "+train.thinker_sees_x0=x_noisy",
+        "+train.thinker_x0_ramp_steps=100",
+        "+train.thinker_x0_lam_std=0.1",
+    ]
+    m, cfg = _build(overrides, painter="null")
+    m.train()
+    raw = _batch(cfg, 8)
+    for step, mean in ((50, 0.5), (95, 0.95), (100, 1.0)):
+        m._ramp_step = step
+        torch.manual_seed(0)
+        [d] = m.prep_mb_data([raw], DEV)
+        s = d["sample"]
+        dx = (s.x_noisy - s.images).flatten(1)
+        lam = ((s.thinker_x0 - s.images).flatten(1) * dx).sum(1) / (dx * dx).sum(1)  # each sample's own lam
+        assert lam.shape == (8,)
+        assert torch.allclose(s.thinker_x0, s.images + lam.view(-1, 1, 1, 1) * (s.x_noisy - s.images), atol=1e-4)
+        assert (lam >= -1e-4).all() and (lam <= 1 + 1e-4).all(), lam
+        std = min(0.1, 1 - mean)
+        if std > 0:
+            assert lam.std() > 0.01 and (lam - mean).abs().max() < 5 * std, (step, lam)
+        else:
+            assert torch.allclose(s.thinker_x0, s.x_noisy, atol=1e-6)
+
+
 def test_curriculum_lam_schedules():
     from types import SimpleNamespace
 

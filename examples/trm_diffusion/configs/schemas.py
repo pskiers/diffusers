@@ -113,6 +113,9 @@ class TrainConfig:
     # With thinker_x0_ramp_steps: the ramp's shape, lam at equally spaced fractions 0 .. 1 of the ramp
     # (non-decreasing, ending at 1), linear in between. None = linear from 0 to 1.
     thinker_x0_ramp_knots: Optional[list[float]] = None
+    # With a curriculum: each sample (per ACT episode) draws its own lam ~ N(the schedule's lam, std^2),
+    # std = min(this, 1 - the schedule's lam) so it shrinks to 0 as lam reaches 1, clipped to [0, 1]. None = off.
+    thinker_x0_lam_std: Optional[float] = None
     # Thinker stage with a trainable painter (joint training): clip the painter's gradient norm to this,
     # apart from the thinker's and the encoder's (the painter stage's own train.grad_clip). None = unclipped.
     painter_grad_clip: Optional[float] = None
