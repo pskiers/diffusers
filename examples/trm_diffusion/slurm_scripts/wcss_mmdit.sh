@@ -230,6 +230,10 @@ MNIST_CNN12="condition_encoder.factor=12 translator.grid=12 thinker.seq_len=144 
 #   mnist_thinker_mmdit_p16_cond_act_cur90000rd_chain_temb_60000  RD's 120k checkpoint, 60k more steps at lam 1:
 #                                                      num_steps 180000, so the learning rate restarts at ~25% of peak
 #                                                      (cosine over 180k at step 120k) and decays to 0
+#   mnist_thinker_mmdit_p16_cond_act_cur90000rd_chain_temb_180000  the _60000 run's final (180k) checkpoint, 120k more
+#                                                      steps at lam 1: num_steps 300000 (learning rate restarts at ~35%)
+#   mnist_thinker_mmdit_cur90000rd_distribution_60000    the distribution run's 120k checkpoint, 60k more steps at lam 1,
+#                                                      same learning-rate schedule as _60000 (num_steps 180000)
 #   mnist_thinker_mmdit_cur90000rd_distribution          RD from scratch (120k), each sample's lam ~ N(RD's lam, std^2),
 #                                                      std = min(.1, 1 - lam), clipped to [0, 1] (train.thinker_x0_lam_std)
 #   mnist_thinker_mmdit_cur90000rd_painter_proxy         RD from scratch (120k) with SUDOKU_PP_KNOTS in place of RD_KNOTS
@@ -252,6 +256,13 @@ case $RUN in
   mnist_thinker_mmdit_p16_cond_act_cur90000rd_chain_temb_60000)
     NAME=$RUN; RUN=mnist_thinker_p16_cond_act_cur90000rd
     XARGS=(run.resume_from_checkpoint=$RD_RUN/checkpoint_step-120000.pt train.num_steps=180000 "${XARGS[@]}") ;;
+  mnist_thinker_mmdit_p16_cond_act_cur90000rd_chain_temb_180000)  # the _60000 run's final (180k) checkpoint, to 300k
+    NAME=$RUN; RUN=mnist_thinker_p16_cond_act_cur90000rd
+    XARGS=(run.resume_from_checkpoint=${RD_RUN}_60000/checkpoint_final.pt train.num_steps=300000 "${XARGS[@]}") ;;
+  mnist_thinker_mmdit_cur90000rd_distribution_60000)  # the distribution run's 120k checkpoint, as _60000 does for RD
+    NAME=$RUN; RUN=mnist_thinker_p16_cond_act_cur90000rd
+    XARGS=(+train.thinker_x0_lam_std=0.1 run.resume_from_checkpoint=runs/mnist_thinker_mmdit_cur90000rd_distribution/checkpoint_step-120000.pt
+      train.num_steps=180000 "${XARGS[@]}") ;;
   mnist_thinker_mmdit_cur90000rd_distribution)  # RD's recipe from scratch, each sample's lam ~ N(RD's lam, min(.1, 1 - lam)^2)
     NAME=$RUN; RUN=mnist_thinker_p16_cond_act_cur90000rd
     XARGS=(+train.thinker_x0_lam_std=0.1 train.num_steps=120000 "${XARGS[@]}") ;;
